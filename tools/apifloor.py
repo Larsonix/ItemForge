@@ -55,11 +55,21 @@ INSTALLED_JAR_PARTS = (
 # set tests that the intended default evidence was actually present.  Most importantly, both are
 # scoped by is_our_class(): a miss owned solely by shaded code is artifact evidence, not evidence
 # that ItemForge's own source failed its control.
-EXPECTED_CONTROL_VERSIONS = {"0.5.0", "0.5.3", "0.5.7", "0.5.8", "0.5.9"}
+#
+# Every archived engine stays in the default set, including the ones the current jar no longer
+# links against: the old failures are the evidence that the floor moved, and the range writer
+# reports them as left below the floor instead of hiding them.  Archive each new engine jar on
+# update day (Maven keeps only five) and add it here.
+_ARCHIVED_ENGINES = (
+    "0.5.0", "0.5.3", "0.5.7", "0.5.8", "0.5.9",
+    "0.6.0", "0.6.9", "0.7.6", "0.7.7",
+    "0.8.0-pre.3", "0.8.0-pre.8", "0.8.0", "0.8.1",
+)
+EXPECTED_CONTROL_VERSIONS = set(_ARCHIVED_ENGINES)
 
 DEFAULT_ENGINE_JARS = tuple(
     ROOT.parent / "APIReference" / "downloads" / f"Server-{version}.jar"
-    for version in ("0.5.0", "0.5.3", "0.5.7", "0.5.8", "0.5.9")
+    for version in _ARCHIVED_ENGINES
 )
 
 # Found by running this grep from the repository root:
@@ -726,20 +736,29 @@ def semver_range(passing_versions: list[str], tested_versions: list[str]) -> str
     return " || ".join(unique_passing)
 
 
-def release_range(report: dict[str, object]) -> tuple[str, list[str]]:
-    rows = report["engines"]
-    failures = [row for row in rows if row["owned_unresolved"] > 0]
-    if failures:
-        summary = ", ".join(
-            f"{row['version']} ({row['owned_unresolved']} owned misses)"
-            for row in failures
-        )
-        raise RuntimeError(
-            "refusing to write serverVersionRange because every tested engine must have "
-            f"zero owned misses; failing evidence: {summary}"
-        )
-    if not rows:
+def release_range(report: dict[str, object]) -> tuple[str, list[str], list[str]]:
+    """Range over the unbroken run of passing engines that ends at the newest one.
+
+    Engines older than that run failed, so the floor sits above them; they are returned as
+    ``left_below`` so the caller prints them rather than hiding them.  The newest engine must
+    pass, and no failing release may land inside the written range.
+    """
+    all_rows = report["engines"]
+    if not all_rows:
         raise RuntimeError("refusing to write serverVersionRange without tested engines")
+    if all_rows[-1]["owned_unresolved"] > 0:
+        raise RuntimeError(
+            "refusing to write serverVersionRange: the newest tested engine "
+            f"{all_rows[-1]['version']} has {all_rows[-1]['owned_unresolved']} owned misses"
+        )
+    start = len(all_rows) - 1
+    while start > 0 and all_rows[start - 1]["owned_unresolved"] == 0:
+        start -= 1
+    rows = all_rows[start:]
+    below = all_rows[:start]
+    left_below = [
+        f"{row['version']} ({row['owned_unresolved']} owned misses)" for row in below
+    ]
 
     def release_core(version: str) -> tuple[int, int, int]:
         parsed = parsed_engine_version(version)
@@ -754,12 +773,23 @@ def release_range(report: dict[str, object]) -> tuple[str, list[str]]:
     newest = release_core(rows[-1]["version"])
     lower = ".".join(str(component) for component in oldest)
     upper = f"{newest[0]}.{newest[1] + 1}.0"
+    # A failing pre-release below the floor is outside a release-only range by Hytale's
+    # npm-strict pre-release rule. A failing RELEASE must be strictly older than the floor.
+    for row in below:
+        parsed = parsed_engine_version(row["version"])
+        if parsed is not None and parsed[1] is None:
+            core = (parsed[0] + (0, 0, 0))[:3]
+            if core >= oldest:
+                raise RuntimeError(
+                    f"refusing to write serverVersionRange: failing release {row['version']} "
+                    f"would fall inside >={lower} <{upper}"
+                )
     prereleases = [
         row["version"]
         for row in rows
         if parsed_engine_version(row["version"])[1] is not None
     ]
-    return f">={lower} <{upper}", prereleases
+    return f">={lower} <{upper}", prereleases, left_below
 
 
 def update_server_range(value: str, *, dry_run: bool) -> tuple[str, str]:
@@ -792,21 +822,56 @@ def update_server_range(value: str, *, dry_run: bool) -> tuple[str, str]:
     return before, after
 
 
+def range_controls() -> None:
+    """Prove release_range refuses what it must before it is trusted to write a range."""
+
+    def rows(*pairs: tuple[str, int]) -> dict[str, object]:
+        return {"engines": [{"version": v, "owned_unresolved": m} for v, m in pairs]}
+
+    def refuses(report: dict[str, object]) -> bool:
+        try:
+            release_range(report)
+        except RuntimeError:
+            return True
+        return False
+
+    value, _, below = release_range(rows(("0.7.7", 1), ("0.8.0", 0)))
+    if value != ">=0.8.0 <0.9.0" or below != ["0.7.7 (1 owned misses)"]:
+        raise RuntimeError(f"range control failed: old failure not left below ({value}, {below})")
+    if not refuses(rows(("0.8.0", 0), ("0.8.1", 1))):
+        raise RuntimeError("range control failed: a failing newest engine was accepted")
+    if not refuses(rows(("0.8.0-pre.8", 0), ("0.8.0", 1), ("0.8.1", 0), ("0.8.2", 1))):
+        raise RuntimeError("range control failed: a failing newest engine was accepted")
+    value, _, _ = release_range(rows(("0.8.0", 0), ("0.8.1", 2), ("0.8.2", 0)))
+    if value != ">=0.8.2 <0.9.0":
+        raise RuntimeError(f"range control failed: a mid-run failure set the floor to {value}")
+    if not refuses(rows()):
+        raise RuntimeError("range control failed: an empty evidence set was accepted")
+    # Two jars of one version (the installed game and its archived copy) that disagree.
+    if not refuses(rows(("0.8.0", 1), ("0.8.0", 0))):
+        raise RuntimeError("range control failed: a failing release inside the range was accepted")
+
+
 def print_range_update(report: dict[str, object], *, dry_run: bool) -> None:
-    value, prereleases = release_range(report)
+    range_controls()
+    value, prereleases, left_below = release_range(report)
     before, after = update_server_range(value, dry_run=dry_run)
     print("\nserverVersionRange update:" + (" (dry run)" if dry_run else ""))
     print(f"-{before}")
     print(f"+{after}")
+    if left_below:
+        print(
+            "apifloor: left below the floor (the built jar does not link on these): "
+            + ", ".join(left_below)
+        )
     if prereleases:
-        newest_core = prereleases[-1].split("-", 1)[0]
         print(
             "apifloor: WARNING: pre-release engine evidence was tested ("
             + ", ".join(prereleases)
             + "), but the written range is deliberately release-only. Hytale applies the "
             "npm-strict pre-release rule, so it will not match those builds unless an AND-set "
-            f"names the same core with a pre-release comparator; >={newest_core}-pre.1 is the "
-            "form a human may want instead."
+            f"names the same core with a pre-release comparator; >={prereleases[0]} (the oldest "
+            "passing pre-release, never an older one) is the form a human may want instead."
         )
 
 

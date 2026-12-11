@@ -75,6 +75,14 @@ class CodecScanner {
     @Volatile
     private var statTypeRegistry: Map<String, String?> = emptyMap()
 
+    /**
+     * DamageCause id → source mod display name, or null for vanilla. Built by [initStatTypes]
+     * alongside the stat registry, so a modded damage type in a DamageResistance / Enhancement /
+     * BaseDamage map is attributed to its mod exactly like a modded stat (finding #5).
+     */
+    @Volatile
+    private var damageCauseSources: Map<String, String?> = emptyMap()
+
     /** True once [initStatTypes] populated [statTypeRegistry] with at least one entry. */
     @Volatile
     private var statTypesReady: Boolean = false
@@ -127,6 +135,22 @@ class CodecScanner {
             // Leave statTypesReady=false → fall back to MAP_VALID_KEYS vanilla set.
             logger.atWarning().withCause(e)
                 .log("CodecScanner: stat-type registry init failed — using vanilla fallback")
+        }
+
+        // Damage causes are an extensible asset registry too (same IndexedLookupTableAssetMap
+        // shape as EntityStatType), so attribute them the same way. Failure leaves every cause
+        // unattributed (null = vanilla grouping) — cosmetic, never blocks editing.
+        try {
+            val causes = com.hypixel.hytale.server.core.modules.entity.damage.DamageCause.getAssetMap()
+            val sources = LinkedHashMap<String, String?>()
+            for (key in causes.assetMap.keys) {
+                val packKey = try { causes.getAssetPack(key) } catch (_: Exception) { null }
+                val mod = modSourceTracker.resolvePackToModName(packKey)
+                sources[key] = if (isVanillaSource(mod)) null else mod
+            }
+            damageCauseSources = sources
+        } catch (e: Exception) {
+            logger.atWarning().withCause(e).log("CodecScanner: damage-cause attribution failed — shown as vanilla")
         }
     }
 
@@ -259,7 +283,8 @@ class CodecScanner {
      *    non-cyclic properties editable — only the recursive field is dropped (treated as "not
      *    present" by [scan], which already tolerates missing keys).
      *
-     * Safety (verified from `BuilderField.encode` / `BuilderCodec.encode0` source, 0.5.3):
+     * Safety (verified from `BuilderField.encode` / `KeyedCodec.put` source, re-verified on 0.8.1
+     * 2026-12-11):
      * - `field.encode(doc, item, extraInfo)` performs NO `pushKey`/`popKey` and no other
      *   `ExtraInfo` mutation, so an overflow thrown mid-field cannot corrupt the shared
      *   thread-local `ExtraInfo` — the next field (and the next scan on this pooled thread)
@@ -333,12 +358,12 @@ class CodecScanner {
         // `ExtraInfo.getVersion()` returns a constant, so scan()'s `extraInfo.version` is ALWAYS
         // that same value on every thread — passing it here selects fields identically to scan().
         //
-        // Re-verified against 0.6.0-pre.9 on 2026-08-27 (Codec/src/main/java/.../ExtraInfo.java):
-        // the engine now names it — `public static final int UNSET_VERSION = Integer.MAX_VALUE`,
-        // and `getVersion()` returns `UNSET_VERSION`. That is a stronger guarantee than the bare
-        // literal this comment used to cite from 0.5.3, so the assumption survives Update 6.
+        // Re-verified on 0.8.1 on 2026-12-11 (Codec/src/main/java/.../ExtraInfo.java:72-74):
+        // `getVersion()` still returns the named constant `UNSET_VERSION` (Integer.MAX_VALUE).
+        // That is a stronger guarantee than the bare literal this comment first cited, so the
+        // assumption survives the 0.8 update.
         //
-        // ⚠ Watch this one anyway. `getLegacyVersion()` is deprecated at 0.6.0-pre.9 with the note
+        // ⚠ Watch this one anyway. `getLegacyVersion()` was deprecated in the 0.6 line with the note
         // that it "exists so that the migration from global versions to per a builder codec
         // versions works smoothly". When per-codec versions land, this constant stops being a
         // constant, and then discoverAllFields() and scan() would silently select DIFFERENT field
@@ -1040,14 +1065,10 @@ class CodecScanner {
             for (validator in validators) {
                 if (validator is RangeValidator<*>) {
                     try {
-                        val minField = RangeValidator::class.java.getDeclaredField("min")
-                        minField.isAccessible = true
-                        val minVal = minField.get(validator)
+                        val minVal = RANGE_MIN_FIELD?.get(validator)
                         if (minVal is Number) min = minVal.toDouble()
 
-                        val maxField = RangeValidator::class.java.getDeclaredField("max")
-                        maxField.isAccessible = true
-                        val maxVal = maxField.get(validator)
+                        val maxVal = RANGE_MAX_FIELD?.get(validator)
                         if (maxVal is Number) max = maxVal.toDouble()
                     } catch (_: Exception) {
                         // Reflection failed — field structure changed, skip gracefully
@@ -1128,14 +1149,18 @@ class CodecScanner {
     }
 
     /**
-     * Source mod for a stat entry, or null for vanilla / non-stat map fields.
+     * Source mod for a map entry, or null for vanilla / unattributed keys.
      *
-     * Only `StatModifiers` entries carry mod attribution — they're keyed by the extensible
-     * [EntityStatType] registry. DamageResistance/Enhancement keys come from a fixed enum
-     * (`DamageCause`), so they're always vanilla.
+     * `StatModifiers` entries are keyed by the extensible [EntityStatType] registry; the
+     * damage-keyed maps by the equally extensible `DamageCause` registry (the old note here said
+     * DamageCause was "a fixed enum, always vanilla" — false since EngineRegistries offered
+     * modded causes, which then appeared unattributed; finding #5).
      */
-    private fun statSourceMod(mapKey: String, entryKey: String): String? =
-        if (mapKey == "StatModifiers") statTypeRegistry[entryKey] else null
+    private fun statSourceMod(mapKey: String, entryKey: String): String? = when {
+        mapKey == "StatModifiers" -> statTypeRegistry[entryKey]
+        mapKey in DAMAGE_CAUSE_KEYED_MAPS -> damageCauseSources[entryKey]
+        else -> null
+    }
 
     /**
      * Reads `EntityStatType.hideFromTooltip` (protected field, no public getter) via reflection.
@@ -1170,6 +1195,19 @@ class CodecScanner {
     }
 
     companion object {
+        /**
+         * RangeValidator.min / .max, resolved ONCE (finding #10: they were looked up with
+         * getDeclaredField for every validator of every field on every scan). null when the
+         * engine renamed them — constraint extraction then skips, as before. HealthMonitor
+         * reports the same two fields at boot.
+         */
+        private val RANGE_MIN_FIELD: java.lang.reflect.Field? = runCatching {
+            RangeValidator::class.java.getDeclaredField("min").also { it.isAccessible = true }
+        }.getOrNull()
+        private val RANGE_MAX_FIELD: java.lang.reflect.Field? = runCatching {
+            RangeValidator::class.java.getDeclaredField("max").also { it.isAccessible = true }
+        }.getOrNull()
+
         /** Category name for top-level item properties. */
         const val CATEGORY_GENERAL = "General"
 
@@ -1256,35 +1294,29 @@ class CodecScanner {
          * `DamageCause` registry via [me.itemforge.compat.EngineRegistries]. This map still backs
          * `DamageClassEnhancement` and `Regenerating`, and covers the window before assets load.
          *
-         * Verified against the 0.5.4 and 0.6.0-pre.9 `damage_cause` registries on 2026-08-27:
-         * both hold the same 15 causes, and the eight listed here are exactly those 15 minus the
+         * Verified against the 0.8.1 `damage_cause` registry on 2026-12-11 (Workshop
+         * `list_hytale_registry`): 20 causes, and the 13 listed here are exactly those 20 minus the
          * seven environmental ones (Command, Drowning, Environment, Environmental, Fall,
-         * OutOfWorld, Suffocation). Environmental causes stay excluded because an item cannot
-         * meaningfully resist or enhance them; non-balance stats (GlidingActive,
-         * DeployablePreview) are excluded for the same reason.
+         * OutOfWorld, Suffocation). 0.8 added Crush, Earth, Lightning, Water and Wind to the eight
+         * of 0.5-0.6. Environmental causes stay excluded because an item cannot meaningfully
+         * resist or enhance them; non-balance stats (GlidingActive, DeployablePreview) are
+         * excluded for the same reason.
          */
+        private val ITEM_DAMAGE_CAUSES = setOf(
+            "Physical", "Projectile", "Bludgeoning", "Slashing", "Crush",
+            "Fire", "Ice", "Elemental", "Poison", "Earth", "Lightning", "Water", "Wind"
+        )
+
         private val MAP_VALID_KEYS = mapOf(
             "StatModifiers" to setOf(
                 "Health", "Stamina", "Mana", "Oxygen", "Ammo",
                 "MagicCharges", "SignatureCharges", "SignatureEnergy", "Immunity"
             ),
-            "DamageResistance" to setOf(
-                "Physical", "Projectile", "Bludgeoning", "Slashing",
-                "Fire", "Ice", "Elemental", "Poison"
-            ),
-            "DamageEnhancement" to setOf(
-                "Physical", "Projectile", "Bludgeoning", "Slashing",
-                "Fire", "Ice", "Elemental", "Poison"
-            ),
+            "DamageResistance" to ITEM_DAMAGE_CAUSES,
+            "DamageEnhancement" to ITEM_DAMAGE_CAUSES,
             "DamageClassEnhancement" to setOf("Light", "Charged", "Signature"),
-            "KnockbackResistances" to setOf(
-                "Physical", "Projectile", "Bludgeoning", "Slashing",
-                "Fire", "Ice", "Elemental", "Poison"
-            ),
-            "KnockbackEnhancements" to setOf(
-                "Physical", "Projectile", "Bludgeoning", "Slashing",
-                "Fire", "Ice", "Elemental", "Poison"
-            ),
+            "KnockbackResistances" to ITEM_DAMAGE_CAUSES,
+            "KnockbackEnhancements" to ITEM_DAMAGE_CAUSES,
             "Regenerating" to setOf("Health", "Stamina", "Mana", "Oxygen")
         )
 
@@ -1316,13 +1348,13 @@ class CodecScanner {
          * Re-verified 2026-08-27 by enumerating the container rather than sampling it: all 861
          * files under `../Assets/` that carry a `Quality` field yield exactly these 11 values and
          * no others (Common 260, Uncommon 152, Developer 113, Rare 107, Junk 54, Epic 50,
-         * Technical 45, Tool 36, Legendary 32, Debug 31, Template 15). The previously recorded
-         * 0.5.0-era list was correct, not merely old.
+         * Technical 45, Tool 36, Legendary 32, Debug 31, Template 15). The list first recorded
+         * at launch was correct, not merely old.
          *
-         * Caveat kept deliberately: `../Assets/` mirrors a shipped build whose exact version is
-         * not pinned, so this is "current vanilla" rather than "verified against 0.5.9". Unlike
-         * StatModifiers and the damage maps, quality is not a live asset registry ItemForge can
-         * read at runtime, so this list cannot self-update.
+         * Re-verified 2026-12-11 on 0.8.1 (Workshop gamedata): `Server/Item/Qualities/` holds
+         * exactly these 11 definition files and no others. Unlike StatModifiers and the damage
+         * maps, ItemForge does not read quality from a live registry at runtime, so this list
+         * cannot self-update.
          */
         private val KNOWN_STRING_OPTIONS = mapOf(
             "Quality" to listOf(

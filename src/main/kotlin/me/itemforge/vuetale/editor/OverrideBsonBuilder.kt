@@ -59,6 +59,29 @@ object OverrideBsonBuilder {
         // Key: varName (e.g., "Swing_Left_Damage"), Value: subField → newValue
         val ivChanges = mutableMapOf<String, MutableMap<String, Any>>()
 
+        // The item's CURRENT full BSON, encoded once and only if a modifier field changed — used to
+        // keep a stat's 2nd+ modifiers (finding #8). The editor shows and edits modifier [0] only;
+        // a one-element array here would, after deepMerge (arrays replace wholesale), DELETE every
+        // other modifier on that stat. Clone the live array and change element 0 instead.
+        val currentBson: BsonDocument? by lazy {
+            runCatching {
+                Item.getAssetMap().getAsset(itemId)?.let {
+                    codecScanner.itemCodec.encode(it, com.hypixel.hytale.codec.ExtraInfo.THREAD_LOCAL.get())
+                }
+            }.getOrNull()
+        }
+        fun modifierArray(fieldId: String, amount: Double, calcType: String): BsonValue {
+            val live = currentBson?.let { BsonHelper.getNestedValue(it, fieldId) }
+            if (live != null && live.isArray && live.asArray().size > 1 && live.asArray()[0].isDocument) {
+                val copy = live.asArray().clone()
+                val first = copy[0].asDocument()
+                first.put("Amount", org.bson.BsonDouble(amount))
+                first.put("CalculationType", org.bson.BsonString(calcType))
+                return copy
+            }
+            return BsonHelper.buildModifierArray(amount, calcType)
+        }
+
         for ((fieldId, newValue) in changes) {
             val field = fieldMap[fieldId] ?: continue
 
@@ -83,11 +106,11 @@ object OverrideBsonBuilder {
                     ?: continue
                 val calcType = newValue["calculationType"] as? String
                     ?: field.calculationType
-                BsonHelper.buildModifierArray(amount, calcType)
+                modifierArray(fieldId, amount, calcType)
             } else if (field.calculationType != null && newValue is Number) {
                 // Modifier field with just a scalar amount (calcType unchanged).
                 // Reconstruct the array with the original calculationType.
-                BsonHelper.buildModifierArray(newValue.toDouble(), field.calculationType)
+                modifierArray(fieldId, newValue.toDouble(), field.calculationType)
             } else {
                 // Simple field: direct BSON conversion
                 BsonHelper.kotlinToBson(newValue, field.valueType)

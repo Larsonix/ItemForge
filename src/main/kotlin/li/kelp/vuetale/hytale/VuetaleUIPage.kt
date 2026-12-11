@@ -115,6 +115,9 @@ class VuetaleUIPage(
         // THIS EventRegistry. Clearing it here ensures mount() starts with a
         // clean slate — only bindings from the NEW Vue app's mount survive.
         app.eventRegistry.closeAll()
+        // A fresh open starts with no host data on the client; values from an earlier open of
+        // this page must not be replayed into elements that now hold something else.
+        hostOwned.clear()
 
         // 1. Mount Vue – synchronously populates the Kotlin element tree
         app.mount()
@@ -204,11 +207,43 @@ class VuetaleUIPage(
     /** Element ids (no `#`) the client currently holds. Mutated only on the V8 thread (onDirty/build). */
     private val clientElementIds = HashSet<String>()
 
+    /**
+     * Data the host pushes that the Vue tree never renders — an ItemGrid's `Slots`, a DropdownBox's
+     * `Entries` — by the element's Vue `id` ([Element.customId]) → (property, last value sent).
+     *
+     * Why: a rebuild (`clear("#App") + appendInline`) wipes that data on the client, and the host's
+     * re-push used to be a separate, 90 ms-delayed packet. When the rebuild reached the client AFTER
+     * the re-push (a search on 4,000 items, measured in game on 0.8.0, 2026-12-10), the dashboard
+     * grid stayed empty and the Mods / field dropdowns showed blank until some later redraw.
+     * Replaying the last value INSIDE the rebuild's own command list makes the order impossible to
+     * get wrong. Written from the host executors, read on the V8 thread: a concurrent map.
+     */
+    private val hostOwned = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Array<*>>>()
+
+    /**
+     * Appends the last host-pushed value of every host-owned element still in the tree. [onlyIds]
+     * limits it to elements the update is (re)creating (a targeted insert); null = all (a rebuild).
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun replayHostOwned(cmd: UICommandBuilder, onlyIds: Set<String>?): Int {
+        var n = 0
+        for ((customId, entry) in hostOwned) {
+            val id = findRenderedIdByCustomId(app.root, customId) ?: continue
+            if (onlyIds != null && id !in onlyIds) continue
+            // UICommandBuilder.set(T[]) picks its codec from the array's runtime component type
+            // (ItemGridSlot[] / DropdownEntryInfo[]), which the stored array keeps.
+            cmd.set("#$id.${entry.first}", entry.second as Array<Any?>)
+            n++
+        }
+        return n
+    }
+
     /** Full clear + re-render of #App. The unconditional fallback — always correct, but resets scroll. */
     private fun fullRebuild() {
         val cmdBuilder = UICommandBuilder()
             .clear("#App")
             .appendInline("#App", app.root.render(0))
+        replayHostOwned(cmdBuilder, null)
         val evtBuilder = UIEventBuilder()
         registerEventBindings(evtBuilder)
         // The whole tree is what the client will now hold.
@@ -220,8 +255,17 @@ class VuetaleUIPage(
     /** Incremental property update: re-send the properties of each dirty (existing) element. */
     private fun emitIncremental(dirtyIds: Set<String>) {
         val cmdBuilder = UICommandBuilder()
+        var sets = 0
         for (rawId in dirtyIds) {
             val element = Element.idElementMap[rawId] ?: continue
+            // Only elements the client holds. A page left with Escape keeps its Vue app running
+            // (the unmount is skipped on purpose — VuetaleIntegration's evalScriptAsync guard), so
+            // its timers can still change ITS elements after the next page opened; a Set on such an
+            // element is "Selected element in CustomUI command was not found" and the client
+            // disconnects (measured in game, 2026-12-10: a dashboard's 10 s Undo timer fired over
+            // an editor). The global idElementMap still holds them; the live tree does not.
+            if (!isReachableFromRoot(element) || rawId !in clientElementIds) continue
+            sets++
             val selector = element.buildUniqueSelector()
             for (prop in element.properties.values) {
                 if (!emitPropertySet(cmdBuilder, selector, prop)) {
@@ -230,6 +274,7 @@ class VuetaleUIPage(
                 }
             }
         }
+        if (sets == 0) return  // every dirty element was stale: nothing for the client
         sendUpdateAsync(cmdBuilder)
     }
 
@@ -270,6 +315,9 @@ class VuetaleUIPage(
         // 1. Removals first. Selectors were captured at removal time = ids the client holds.
         //    Deduped: the same element must never be removed twice (second = remove-of-missing).
         for (sel in removedSelectors.toSet()) {
+            // Never remove what the client does not hold (a stale page's element, or one inserted
+            // and removed within this batch): a remove-of-missing disconnects the client too.
+            if (sel.removePrefix("#") !in clientElementIds) continue
             cmd.remove(sel)
             commandCount++
         }
@@ -292,6 +340,7 @@ class VuetaleUIPage(
         for (rawId in dirtyIds) {
             if (rawId in insertedIds) continue
             val element = Element.idElementMap[rawId] ?: continue
+            if (!isReachableFromRoot(element) || rawId !in clientElementIds) continue  // stale (see emitIncremental)
             val selector = element.buildUniqueSelector()
             for (prop in element.properties.values) {
                 if (!emitPropertySet(cmd, selector, prop)) return false
@@ -300,6 +349,10 @@ class VuetaleUIPage(
         }
 
         if (commandCount == 0) return true  // everything cancelled out — nothing to send
+
+        // 3b. A host-owned element (grid, data dropdown) created by this insert arrives empty:
+        //     give it its last value in the same update.
+        replayHostOwned(cmd, insertedIds)
 
         // 4. Bindings for the NEW subtrees only. Client-side bindings are additive, so
         //    re-sending existing elements' bindings would duplicate their callbacks.
@@ -531,6 +584,7 @@ class VuetaleUIPage(
      */
     fun pushItemGridSlots(customId: String, slots: Array<ItemGridSlot>): Boolean {
         if (!isActive) return false
+        hostOwned[customId] = "Slots" to slots
         val gridId = findRenderedIdByCustomId(app.root, customId) ?: return false
         // Off-tree (incremental) Set — clear=false. Vue's render tree is untouched, so no
         // event-binding churn; the grid's own SlotClicking bindings (registered at mount)
@@ -567,6 +621,7 @@ class VuetaleUIPage(
      */
     fun pushDropdownEntries(customId: String, entries: Array<DropdownEntryInfo>): Boolean {
         if (!isActive) return false
+        hostOwned[customId] = "Entries" to entries
         val dropdownId = findRenderedIdByCustomId(app.root, customId) ?: return false
         val cmd = UICommandBuilder().set("#$dropdownId.Entries", entries)
         sendUpdate(cmd, false)

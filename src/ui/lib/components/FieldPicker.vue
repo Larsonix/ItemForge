@@ -128,11 +128,20 @@ const pickerStyle = computed(() => ({ ...props.elStyle, SearchInputStyle: SEARCH
  */
 interface PickerEntry { label: string; value: string; tooltip?: string }
 const entries = computed<PickerEntry[]>(() => {
+  // The client's search box filters rows by their text and drops the category dividers, so a
+  // name used in several categories (Health in Armor Stats, Regeneration, Utility Effects…) showed
+  // as identical rows with no way to tell them apart (seen in game, 2026-12-10). Such a name
+  // carries its category in its own row: "Health (Armor Stats)". Unique names stay short.
+  const seen = new Map<string, number>()
+  for (const g of groups.value) for (const f of g.fields) seen.set(f.label, (seen.get(f.label) ?? 0) + 1)
   const out: PickerEntry[] = []
   if (props.includeNone) out.push({ label: props.noneLabel || '- None -', value: 'none' })
   for (const g of groups.value) {
     out.push({ label: `-- ${g.category} --`, value: `__hdr_${g.category}` })
-    for (const f of g.fields) out.push({ label: f.label, value: f.id })
+    for (const f of g.fields) {
+      const label = (seen.get(f.label) ?? 0) > 1 ? `${f.label} (${g.category})` : f.label
+      out.push({ label, value: f.id })
+    }
   }
   return out
 })

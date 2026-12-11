@@ -27,8 +27,11 @@ class RecipeOriginalsCache(
     private val recipeCodec: BuilderCodec<CraftingRecipe>
 ) {
 
-    /** recipeId → pre-override BSON snapshot. */
-    private val cache = HashMap<String, BsonDocument>()
+    /**
+     * recipeId → pre-override BSON snapshot. Concurrent: captured on the editor worker, the batch
+     * worker and the committer's deferred worker, read on the V8 thread (review finding #41).
+     */
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, BsonDocument>()
 
     /**
      * Captures the current recipe state as a BSON snapshot.
@@ -39,7 +42,7 @@ class RecipeOriginalsCache(
     fun capture(recipeId: String, recipe: CraftingRecipe) {
         if (cache.containsKey(recipeId)) return
         val extraInfo = ExtraInfo.THREAD_LOCAL.get()
-        cache[recipeId] = recipeCodec.encode(recipe, extraInfo)
+        cache.putIfAbsent(recipeId, recipeCodec.encode(recipe, extraInfo))
     }
 
     /** Returns the original BSON snapshot, or null if never captured. */

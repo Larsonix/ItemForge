@@ -158,22 +158,48 @@ function onValueInput(v: string) {
 }
 
 // ── Apply ──
+/**
+ * True when the server accepted the dispatch. Shows the server's reason in the summary line when it
+ * did not — the old code ignored the reply and announced "Batch applied" even when the server had
+ * refused (e.g. "Missing arguments", which every batch got while the player id was lost — #56).
+ */
+function accepted(replyJson: string): boolean {
+  try {
+    const resp = JSON.parse(replyJson)
+    if (resp?.success) return true
+    previewError.value = resp?.error || 'This batch was refused by the server.'
+  } catch {
+    previewError.value = 'The server took too long to respond.'
+  }
+  globalThis.itemForgeBridge.requestFlush()
+  return false
+}
+
 function onApply() {
   const bridge = globalThis.dashboardBridge
   if (props.kind === 'reset') {
-    bridge.batchReset(props.playerId, idsJson.value)
+    if (!accepted(bridge.batchReset(props.playerId, idsJson.value))) return
     emit('applied', `Reset ${count.value} items`, false)
     return
   }
   if (valueText.trim() === '') return
+  // Finding #42: the preview runs 1 s after typing stops. A value typed and applied inside that
+  // second was never previewed, and the toast count came from the previous preview. Preview it
+  // now instead of applying; the admin applies after seeing it.
+  if (valueText !== valueStr.value) {
+    if (previewTimer) { clearTimeout(previewTimer); previewTimer = null }
+    runPreview()
+    return
+  }
   if (props.kind === 'stat') {
     if (appliedCount.value === 0) return
-    bridge.batchApply(props.playerId, idsJson.value, fieldId.value, operation.value, valueText)
+    if (!accepted(bridge.batchApply(props.playerId, idsJson.value, fieldId.value, operation.value, valueText))) return
     const f = fields.value.find(x => x.id === fieldId.value)
-    emit('applied', `${f?.label ?? fieldId.value} - ${appliedCount.value} items`, true)
+    const name = f ? `${f.label} (${f.category})` : fieldId.value
+    emit('applied', `${name} - ${appliedCount.value} items`, true)
   } else {
     if (appliedCount.value === 0) return
-    bridge.batchRecipeScale(props.playerId, idsJson.value, valueText, recipeTarget.value)
+    if (!accepted(bridge.batchRecipeScale(props.playerId, idsJson.value, valueText, recipeTarget.value))) return
     emit('applied', `Recipe scale - ${appliedCount.value} items`, true)
   }
 }

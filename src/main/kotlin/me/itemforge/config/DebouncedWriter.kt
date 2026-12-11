@@ -38,7 +38,8 @@ import com.hypixel.hytale.logger.HytaleLogger
  * - [pendingWrite] is an [AtomicReference] — lock-free updates from any thread
  * - [scheduledTask] mutations are synchronized — prevents cancel/schedule races
  * - [AtomicFileWriter.write] is thread-safe for different paths
- * - The scheduled executor is single-threaded — no concurrent writes to same file
+ * - [flush] is serialised by its own lock: it also runs on caller threads (periodic snapshot,
+ *   migration, shutdown), so the single-threaded executor alone did not prevent two writes at once
  *
  * ## Evidence
  *
@@ -111,16 +112,25 @@ class DebouncedWriter(
      * this runs on the scheduler thread (or shutdown path).
      */
     fun flush() {
-        val pending = pendingWrite.getAndSet(null) ?: return
+        // One flush at a time (finding #15). flush() runs on the scheduler thread AND on caller
+        // threads (every 50th save, migrations, shutdown); unserialised, two could write the same
+        // `.tmp` at once and produce a corrupt file. Taking the content INSIDE the lock also keeps
+        // the order right: whoever takes later holds the later content and writes last.
+        synchronized(flushLock) {
+            val pending = pendingWrite.getAndSet(null) ?: return
 
-        try {
-            writer.write(pending.path, pending.content)
-        } catch (e: IOException) {
-            logger?.atSevere()?.log("DebouncedWriter: Failed to write ${pending.path.fileName}: ${e.message}")
-            // Re-set the pending write so it can be retried on next schedule or shutdown
-            pendingWrite.compareAndSet(null, pending)
+            try {
+                writer.write(pending.path, pending.content)
+            } catch (e: IOException) {
+                logger?.atSevere()?.log("DebouncedWriter: Failed to write ${pending.path.fileName}: ${e.message}")
+                // Re-set the pending write so it can be retried on next schedule or shutdown
+                pendingWrite.compareAndSet(null, pending)
+            }
         }
     }
+
+    /** Serialises [flush] — see its comment. */
+    private val flushLock = Any()
 
     /**
      * Synchronous flush + executor shutdown. Ensures all pending writes complete

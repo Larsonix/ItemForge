@@ -35,11 +35,17 @@ import com.hypixel.hytale.server.core.asset.AssetModule
  */
 class ModSourceTracker {
 
-    /** Item ID → resolved mod display name. */
-    private val itemModMap = HashMap<String, String>()
+    // Thread-safe (finding #36): track() runs on the world thread for every LoadedAssetsEvent<Item>
+    // while the dashboard warm thread iterates the mod list and the V8 thread calls getModName. The
+    // old plain HashMap/LinkedHashSet could throw ConcurrentModificationException mid-warm.
 
-    /** All unique mod names seen, in insertion order (for dropdown stability). */
+    /** Item ID → resolved mod display name. */
+    private val itemModMap = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** All unique mod names seen, in insertion order (for dropdown stability). Guarded by itself. */
     private val knownMods = LinkedHashSet<String>()
+
+    private fun addMod(name: String) = synchronized(knownMods) { knownMods.add(name) }
 
     /**
      * Scans all items in the asset map and builds the item→mod mapping.
@@ -60,14 +66,14 @@ class ModSourceTracker {
             if (isItemForgePack(packKey)) {
                 if (!itemModMap.containsKey(itemId)) {
                     itemModMap[itemId] = UNKNOWN
-                    knownMods.add(UNKNOWN)
+                    addMod(UNKNOWN)
                 }
                 continue
             }
 
             val modName = resolveModName(packKey, assetModule)
             itemModMap[itemId] = modName
-            knownMods.add(modName)
+            addMod(modName)
         }
     }
 
@@ -90,7 +96,7 @@ class ModSourceTracker {
         val assetModule = try { AssetModule.get() } catch (_: Exception) { null }
         val modName = resolveModName(packKey, assetModule)
         itemModMap[itemId] = modName
-        knownMods.add(modName)
+        addMod(modName)
     }
 
     /**
@@ -105,7 +111,7 @@ class ModSourceTracker {
      * Returns all known mod names, in the order they were first seen.
      * Used to populate the mod filter dropdown in the dashboard.
      */
-    fun getAllModNames(): Set<String> = knownMods
+    fun getAllModNames(): Set<String> = synchronized(knownMods) { LinkedHashSet(knownMods) }
 
     /**
      * Returns the number of items tracked from the given mod.

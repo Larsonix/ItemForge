@@ -632,6 +632,7 @@ watch(recipeData, (rd) => {
     uid: nextInputUid++,
     itemId: input.itemId,
     resourceTypeId: input.resourceTypeId,
+    itemTag: input.itemTag ?? null,
     quantity: input.quantity,
     displayName: input.displayName,
     originalIndex: input.index,
@@ -671,7 +672,7 @@ function cancelInputSearch() {
   // If the input is new and has no material, remove it (admin cancelled without picking)
   if (idx >= 0) {
     const li = localInputs.value[idx]
-    if (li.isNew && !li.itemId && !li.resourceTypeId) {
+    if (li.isNew && !li.itemId && !li.resourceTypeId && !li.itemTag) {
       localInputs.value = localInputs.value.filter((_, i) => i !== idx)
     }
   }
@@ -719,6 +720,7 @@ function selectSearchResult(result: MaterialSearchResult) {
   const li = localInputs.value[idx]
   li.itemId = result.type === 'item' ? result.id : null
   li.resourceTypeId = result.type === 'resource' ? result.id : null
+  li.itemTag = result.type === 'tag' ? result.id : null
   li.displayName = result.displayName
   // Close search panel
   searchingInputUid.value = null
@@ -736,6 +738,7 @@ function addInput() {
     uid: nextInputUid++,
     itemId: null,
     resourceTypeId: null,
+    itemTag: null,
     quantity: 1,
     displayName: '',
     originalIndex: null,
@@ -788,7 +791,7 @@ function syncInputChanges() {
     localInputs.value.some((li, i) => {
       const orig = origInputs[i]
       if (!orig) return true
-      return li.itemId !== orig.itemId || li.resourceTypeId !== orig.resourceTypeId
+      return !sameMaterial(li, orig)
     })
 
   // Preserve non-input recipe changes (time, knowledge, benches, etc.)
@@ -798,12 +801,17 @@ function syncInputChanges() {
 
   if (hasStructural) {
     // Full replacement: send complete input list
+    // Each row carries originalIndex so the server merges onto that entry and keeps the keys this
+    // editor does not show (Metadata; any future key). Tag inputs (0.8.0 ItemTag) are a real
+    // material kind — filtering them out here used to delete them on any structural edit.
     const inputsFull = localInputs.value
-      .filter(li => li.itemId || li.resourceTypeId) // Skip incomplete entries
+      .filter(li => li.itemId || li.resourceTypeId || li.itemTag) // Skip incomplete entries
       .map(li => ({
         itemId: li.itemId,
         resourceTypeId: li.resourceTypeId,
+        itemTag: li.itemTag,
         quantity: li.quantity,
+        originalIndex: li.originalIndex,
       }))
     editor.onRecipeChanged({ ...base, inputsFull })
   } else {
@@ -837,13 +845,21 @@ function syncInputChanges() {
 
 // ── Input "was:" and display helpers ──────────────────────────────────────
 
+/** Whether a local input names the same material as a server input — all three kinds
+ *  (itemId, resourceTypeId, 0.8.0 itemTag). `?? null` because Gson omits null fields. */
+function sameMaterial(li: LocalInput, orig: { itemId: string | null; resourceTypeId: string | null; itemTag?: string | null }): boolean {
+  return (li.itemId ?? null) === (orig.itemId ?? null) &&
+    (li.resourceTypeId ?? null) === (orig.resourceTypeId ?? null) &&
+    (li.itemTag ?? null) === (orig.itemTag ?? null)
+}
+
 /** Whether a local input's material was changed from the original */
 function isLocalInputMaterialModified(li: LocalInput): boolean {
   if (li.isNew) return false // New inputs don't have "modified" styling — they have "(new)"
   if (li.originalIndex == null) return false
   const orig = recipeData.value?.inputs[li.originalIndex]
   if (!orig) return false
-  return li.itemId !== orig.itemId || li.resourceTypeId !== orig.resourceTypeId
+  return !sameMaterial(li, orig)
 }
 
 /** Whether a local input's quantity was changed from the original */
@@ -862,7 +878,7 @@ const hasInputChanges = computed(() => {
   return localInputs.value.some((li, i) => {
     const orig = origInputs[i]
     if (!orig) return true
-    return li.itemId !== orig.itemId || li.resourceTypeId !== orig.resourceTypeId || li.quantity !== orig.quantity
+    return !sameMaterial(li, orig) || li.quantity !== orig.quantity
   })
 })
 
@@ -877,15 +893,15 @@ const hasInputChanges = computed(() => {
  * @see SCROLL_RESET_INVESTIGATION.md for the root cause analysis
  */
 function getLocalInputSubtitle(li: LocalInput): string {
-  if (editor.afterReset.value) return li.itemId || li.resourceTypeId || ' '
+  if (editor.afterReset.value) return li.itemId || li.resourceTypeId || li.itemTag || ' '
   if (li.isNew) return '(new)'
   if (li.originalIndex == null) return ' '
   const orig = recipeData.value?.originalInputs?.[li.originalIndex] ?? recipeData.value?.inputs[li.originalIndex]
-  if (!orig) return li.itemId || li.resourceTypeId || ' '
+  if (!orig) return li.itemId || li.resourceTypeId || li.itemTag || ' '
   // Only show "was:" for material changes — NOT quantity (scroll reset hazard)
-  const materialChanged = li.itemId !== orig.itemId || li.resourceTypeId !== orig.resourceTypeId
+  const materialChanged = !sameMaterial(li, orig)
   if (materialChanged) return `was: ${orig.displayName}`
-  return li.itemId || li.resourceTypeId || ' '
+  return li.itemId || li.resourceTypeId || li.itemTag || ' '
 }
 
 /** Style for input subtitle — gold for material changes, subtle for normal */
@@ -895,7 +911,7 @@ function getLocalInputSubtitleStyle(li: LocalInput): Record<string, unknown> {
   const orig = recipeData.value?.inputs[li.originalIndex]
   if (!orig) return RL.subtitle
   // Only material change triggers gold — NOT quantity (same scroll reset reason)
-  if (li.itemId !== orig.itemId || li.resourceTypeId !== orig.resourceTypeId) return RL.was
+  if (!sameMaterial(li, orig)) return RL.was
   return RL.subtitle
 }
 
@@ -933,7 +949,11 @@ function getDisplayMemoriesLevel(): string {
 const benchOptions = computed(() => {
   const registry = recipeData.value?.benchRegistry
   if (!registry) return []
-  return Object.values(registry).sort((a, b) => a.displayName.localeCompare(b.displayName))
+  // Plain comparer, not localeCompare: Javet's V8 may lack ICU (finding #52; same rule as the rest of the UI).
+  return Object.values(registry).sort((a, b) => {
+    const x = a.displayName.toLowerCase(), y = b.displayName.toLowerCase()
+    return x < y ? -1 : x > y ? 1 : 0
+  })
 })
 
 /** Panel options for a specific bench id (from registry) */
@@ -1157,6 +1177,8 @@ function syncBenchChanges() {
         benchId: b.benchId,
         categories: b.categories,
         requiredTierLevel: b.requiredTierLevel,
+        // Lets the server merge onto the original entry → RequiredAugmentTags (0.8.0) survives.
+        originalIndex: b.originalIndex,
       }))
     editor.onRecipeChanged({ ...base, benchesFull })
   } else {
@@ -1720,6 +1742,14 @@ function onFieldChanged(fieldId: string, newValue: unknown) {
     : editor.afterReset.value
       ? (field.originalValue ?? field.currentValue)
       : field.currentValue
+  // A numeric box left empty or invalid means "no change" (FieldEditor emits null): drop any
+  // pending edit for it instead of keeping the last partial number typed (finding #43).
+  if (newValue === null && (field.valueType === 'DOUBLE' || field.valueType === 'INTEGER')) {
+    const copy = { ...editor.pendingChanges.value }
+    delete copy[fieldId]
+    editor.pendingChanges.value = copy
+    return
+  }
   // For modifier fields, the base must be composite {amount, calculationType}
   // so valuesEqual can properly detect when the admin reverts both to original.
   // When scalarBase is null (field not set on item), use null as serverValue —
@@ -1738,15 +1768,22 @@ function onFieldChanged(fieldId: string, newValue: unknown) {
   // V8 tick (50ms). Calling requestFlush here would force immediate processing.
 }
 
+/**
+ * The scope flag every save must carry. Local scope only applies to a BASE-source save (the held
+ * item's own fields); STACK: sources already write to the held item via their source id, and
+ * extension/MOD: sources are global. EVERY save entry point (Save, Save & Close) must use this:
+ * the server reads a missing scope as GLOBAL (EditorBridge.executeSave), so a call that forgets it
+ * writes a "This item" edit to every copy of the item type (review finding #39).
+ */
+function currentSaveScope(): 'local' | undefined {
+  return (effectiveSaveSource.value === 'BASE' && effectiveScope.value === 'local') ? 'local' : undefined
+}
+
 function onSave() {
   if (!editor.isDirty.value || !payload.value) return
   // effectiveSaveSource: API extensions route to their provider; BASE and "MOD:" stat
   // sources both save to the base item (modded StatModifiers are base overrides).
-  // Local scope only applies to a BASE-source save (the held item's own fields);
-  // STACK: sources already write to the held item via their source id, extension/MOD: are global.
-  const saveScope: 'local' | undefined =
-    (effectiveSaveSource.value === 'BASE' && effectiveScope.value === 'local') ? 'local' : undefined
-  editor.save(playerId.value, payload.value.itemId, effectiveSaveSource.value, saveScope)
+  editor.save(playerId.value, payload.value.itemId, effectiveSaveSource.value, currentSaveScope())
   // save() is synchronous — a permission denial is now visible on the composable.
   consumePermissionDenial()
 }
@@ -1789,7 +1826,7 @@ function onClose() {
  */
 function onSaveAndClose() {
   if (!editor.isDirty.value || !payload.value) return
-  editor.save(playerId.value, payload.value.itemId, effectiveSaveSource.value)
+  editor.save(playerId.value, payload.value.itemId, effectiveSaveSource.value, currentSaveScope())
   // Permission revoked mid-session: dismiss this dialog and show the denial.
   if (editor.permissionDenied.value) {
     showUnsavedOverlay.value = false

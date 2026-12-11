@@ -202,7 +202,7 @@ class EditorBridge(
 
     /**
      * Resolves a player-id string to a [PermissionChecker.canReset] verdict.
-     * Fail-closed on an unparseable id. Used by reset() and resetField().
+     * Fail-closed on an unparseable id. Used by reset().
      */
     private fun canResetByPlayerId(playerId: String): Boolean {
         val uuid = try {
@@ -399,6 +399,7 @@ class EditorBridge(
                     val success = overrideEngine.applyAndSync(itemId, overrideBson)
                     if (!success) {
                         logger.atWarning().log("EditorBridge: async applyAndSync failed for '%s'", itemId)
+                        runtime.tellApplyFailed(playerId, itemId)
                         return@runAsync
                     }
 
@@ -414,6 +415,7 @@ class EditorBridge(
                     logger.atFine().log("[TIMING] async applyAndSync: %dms for '%s' (%d fields)", asyncElapsed, itemId, changesMap.size)
                 } catch (e: Exception) {
                     logger.atSevere().withCause(e).log("EditorBridge: async save failed for '%s'", itemId)
+                    runtime.tellApplyFailed(playerId, itemId)
                 }
             }, runtime.asyncExecutor).thenRunAsync({
                 refreshHeldItems(playerId, itemId)
@@ -705,79 +707,9 @@ class EditorBridge(
         }
     }
 
-    /**
-     * Resets a single field override, keeping other overrides intact.
-     *
-     * Flow:
-     * 1. Remove the field from the override config
-     * 2. If override is now empty, do a full reset
-     * 3. If override still has fields, re-apply the remaining override
-     * 4. Audit log
-     * 5. Return updated payload
-     *
-     * @param playerId The player's UUID as string
-     * @param itemId The item being edited
-     * @param fieldId The dot-separated field ID to reset (e.g., "MaxDurability")
-     * @return JSON string of updated EditorPayload
-     */
-    /**
-     * Resets a single field override, keeping other overrides intact.
-     * Same async pattern — revertItem/applyAndSync call loadAssets().
-     */
-    fun resetField(playerId: String, itemId: String, fieldId: String): String {
-        plugin.v8Watchdog.recordBridgeCall("resetField", itemId, fieldId)
-        return try {
-            // Permission gate — per-field reset is still a reset.
-            if (!canResetByPlayerId(playerId)) {
-                logger.atWarning().log("EditorBridge: resetField denied for '%s.%s' by %s", itemId, fieldId, playerId)
-                return gson.toJson(mapOf(
-                    "success" to false,
-                    "permissionDenied" to true,
-                    "error" to "You don't have permission to reset items."
-                ))
-            }
-
-            val configManager = plugin.configManager
-
-            // Config changes are safe on V8 thread (no locks)
-            val topLevelKey = fieldId.split(".").first()
-            configManager.itemOverrides.removeField(itemId, topLevelKey)
-            val remainingOverride = configManager.itemOverrides.getOverride(itemId)
-
-            // NOTE: fieldCache intentionally kept — codec metadata (valueType, constraints)
-            // is valid regardless of override state. See reset() comment for rationale.
-
-            // Dispatch revert + re-apply off V8 thread. Uses asyncExecutor to
-            // avoid ForkJoinPool contention with Vuetale's sendUpdateAsync.
-            java.util.concurrent.CompletableFuture.runAsync({
-                try {
-                    val overrideEngine = plugin.overrideEngine
-                    val auditLogger = plugin.auditLogger
-
-                    if (remainingOverride == null || remainingOverride.size() == 0) {
-                        overrideEngine.revertItem(itemId)
-                    } else {
-                        overrideEngine.revertItem(itemId)
-                        val remainingBson = org.bson.BsonDocument.parse(remainingOverride.toString())
-                        overrideEngine.applyAndSync(itemId, remainingBson)
-                    }
-
-                    // Update dashboard cache so navigate-back shows fresh data
-                    plugin.dashboardBridge.updateCachedItem(itemId)
-
-                    auditLogger.logEdit(playerId, itemId, fieldId, null, "(reset)")
-                    logger.atInfo().log("Reset field '%s' on '%s' by %s", fieldId, itemId, playerId)
-                } catch (e: Exception) {
-                    logger.atSevere().withCause(e).log("EditorBridge: async resetField failed for '%s.%s'", itemId, fieldId)
-                }
-            }, runtime.asyncExecutor)
-
-            gson.toJson(mapOf("success" to true))
-        } catch (e: Exception) {
-            logger.atSevere().withCause(e).log("EditorBridge.resetField() failed for '%s.%s'", itemId, fieldId)
-            gson.toJson(buildErrorPayload(itemId, "Reset field failed: ${e.message}"))
-        }
-    }
+    // resetField was removed (review finding #21): no UI called it, and its body removed the whole
+    // TOP-LEVEL key (`Armor` for `Armor.StatModifiers.Health`), wiping every override in that
+    // component. A per-field reset, if ever wanted, must remove only the leaf path.
 
     /**
      * Closes the editor page for a player.
@@ -826,7 +758,7 @@ class EditorBridge(
                 return
             }
 
-            runtime.fieldCache.clear()
+            runtime.releaseEditor(playerId)
 
             val store = ref.store
             val world = store.externalData.world
@@ -1121,9 +1053,17 @@ class EditorBridge(
      * Increments the page generation counter so any in-flight deferred close
      * from a previous session knows to abort.
      */
-    fun onEditorOpened(playerId: String) {
+    fun onEditorOpened(playerId: String, itemId: String) {
         runtime.pageGeneration.computeIfAbsent(playerId) { java.util.concurrent.atomic.AtomicLong(0) }
             .incrementAndGet()
+        // A new open replaces this player's previous item. Record the new one FIRST: the payload
+        // build already wrote fieldCache[itemId] before this call, so releasing first would delete
+        // the cache just built when the same item is reopened. Then drop the previous item's entry
+        // only if it differs and nobody else has it open.
+        val previous = runtime.openItemByPlayer.put(playerId, itemId)
+        if (previous != null && previous != itemId && !runtime.openItemByPlayer.containsValue(previous)) {
+            runtime.fieldCache.remove(previous)
+        }
     }
 
     /**
@@ -1132,7 +1072,7 @@ class EditorBridge(
      * the editor is no longer active.
      */
     fun onEditorClosed(playerId: String) {
-        runtime.fieldCache.clear()
+        runtime.releaseEditor(playerId)
         // Clear any per-stack edit session so it can't leak onto a later open.
         runCatching { runtime.stackSessions.remove(UUID.fromString(playerId)) }
     }
@@ -1143,7 +1083,7 @@ class EditorBridge(
      */
     fun onPlayerDisconnect(playerId: String) {
         runtime.pageGeneration.remove(playerId)
-        runtime.fieldCache.clear()
+        runtime.releaseEditor(playerId)
         // Clear any per-stack edit session.
         runCatching { runtime.stackSessions.remove(UUID.fromString(playerId)) }
     }

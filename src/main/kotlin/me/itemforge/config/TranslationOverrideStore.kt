@@ -80,6 +80,9 @@ class TranslationOverrideStore(
                 logger?.atWarning()?.withCause(e)
                     ?.log("TranslationOverrideStore: failed to read %s — starting empty", filePath.fileName)
                 overrides.clear()
+                // Starting empty means the next rename rewrites this file with only that rename.
+                // Copy the unreadable file aside first so the admin's names are never lost (#14).
+                RecoveringReader.quarantine(filePath, logger)
             }
             return overrides.size
         }

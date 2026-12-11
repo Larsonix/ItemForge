@@ -126,6 +126,16 @@ class HeldStackSaveHandler(
                 val held = com.hypixel.hytale.server.core.inventory.InventoryComponent.getItemInHand(store, ref)
                     ?: return@execute
                 if (held.isEmpty) return@execute
+                // Same hand-swap guard as executeLocalBaseSave (finding #25): without it, swapping
+                // items between open and save wrote this namespace's keys onto a different item.
+                if (held.itemId != itemId) {
+                    logger.atWarning().log(
+                        "EditorBridge: stack save skipped — held item '%s' no longer matches edited '%s'",
+                        held.itemId, itemId
+                    )
+                    runtime.tell(playerId, runtime.notHoldingText(itemId))
+                    return@execute
+                }
 
                 // Fold each changed key into a fresh metadata document. withMetadata clones +
                 // returns a NEW ItemStack (copy-on-write); a null value REMOVES the key (matches
@@ -263,6 +273,7 @@ class HeldStackSaveHandler(
                         "EditorBridge: local-base save skipped — held item '%s' no longer matches edited '%s'",
                         held.itemId, itemId
                     )
+                    runtime.tell(playerId, runtime.notHoldingText(itemId))
                     return@execute
                 }
 

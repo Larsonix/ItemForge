@@ -355,7 +355,7 @@ data class DashboardState(
  * Builds a minimal error payload for when item lookup or scanning fails.
  *
  * Shared by the payload assembler (when a build fails) and the editor bridge's
- * reset/resetField error paths. Pure — only literal map construction.
+ * reset error paths. Pure — only literal map construction.
  */
 fun buildErrorPayload(itemId: String, error: String): Map<String, Any?> {
     return mapOf(
@@ -544,7 +544,13 @@ data class RecipeInputData(
     /** Amount required. Always >= 1. */
     val quantity: Int,
     /** Resolved display name (from ItemNameResolver or formatted ResourceTypeId). */
-    val displayName: String
+    val displayName: String,
+    /**
+     * Item-tag wildcard (MaterialQuantity `ItemTag`, e.g. `Utility_Bag_Seed`, re-verified on 0.8.1): any item
+     * carrying the tag satisfies the input. null when the input uses itemId/resourceTypeId. Carried
+     * to the UI so a structural input edit keeps it (review findings #20/#44).
+     */
+    val itemTag: String? = null
 )
 
 /**

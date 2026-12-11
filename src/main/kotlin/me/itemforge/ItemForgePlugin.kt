@@ -2,6 +2,7 @@ package me.itemforge
 
 import com.hypixel.hytale.assetstore.event.LoadedAssetsEvent
 import com.hypixel.hytale.assetstore.map.DefaultAssetMap
+import com.hypixel.hytale.server.core.asset.type.item.config.CraftingRecipe
 import com.hypixel.hytale.server.core.asset.type.item.config.Item
 import com.hypixel.hytale.server.core.plugin.JavaPlugin
 import com.hypixel.hytale.server.core.plugin.JavaPluginInit
@@ -148,6 +149,25 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
             LoadedAssetsEvent::class.java,
             Item::class.java,
             ::handleItemsLoaded
+        )
+        // LoadedAssetsEvent<CraftingRecipe>: re-applies our recipe overrides when the engine
+        // regenerates a generated recipe over them (it does so on every Item load — finding #13).
+        eventRegistry.register(
+            LoadedAssetsEvent::class.java,
+            CraftingRecipe::class.java,
+            ::handleRecipesLoaded
+        )
+        // Damage-cause and stat-type registries are extensible assets. A runtime load (mod reload)
+        // can add entries; both caches were filled once at start and never refreshed (finding #7).
+        eventRegistry.register(
+            LoadedAssetsEvent::class.java,
+            com.hypixel.hytale.server.core.modules.entity.damage.DamageCause::class.java,
+            ::handleDamageCausesLoaded
+        )
+        eventRegistry.register(
+            LoadedAssetsEvent::class.java,
+            com.hypixel.hytale.server.core.modules.entitystats.asset.EntityStatType::class.java,
+            ::handleStatTypesLoaded
         )
 
         // Inspect Mode: create the shared state manager and register the
@@ -332,7 +352,9 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
             assetLoadListener = AssetLoadListener(
                 configManager, overrideEngine, originalsCache, committer,
                 modSourceTracker, tagCache, logger,
-                materialIndex = materialIndex
+                materialIndex = materialIndex,
+                recipeOverrideEngine = recipeOverrideEngine,
+                benchRegistry = benchRegistry
             )
 
             // 8. Mark as started — event handler can now access subsystems
@@ -478,6 +500,11 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
                 auditLogger.flush()
             }
 
+            // 4. Stop the committer's deferred worker (recipe re-apply, finding #13).
+            if (::committer.isInitialized) {
+                committer.shutdown()
+            }
+
         } catch (e: Exception) {
             logger.atSevere().withCause(e).log("Error during ItemForge shutdown")
         }
@@ -502,6 +529,47 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
             assetLoadListener.onItemsLoaded(event)
         } catch (e: Exception) {
             logger.atSevere().withCause(e).log("Error handling LoadedAssetsEvent")
+        }
+    }
+
+    private fun handleDamageCausesLoaded(
+        event: LoadedAssetsEvent<String, com.hypixel.hytale.server.core.modules.entity.damage.DamageCause,
+            com.hypixel.hytale.assetstore.map.IndexedLookupTableAssetMap<String,
+                com.hypixel.hytale.server.core.modules.entity.damage.DamageCause>>
+    ) {
+        if (!started || event.isInitial) return
+        me.itemforge.compat.EngineRegistries.invalidate()
+        refreshRegistrySnapshots()
+    }
+
+    private fun handleStatTypesLoaded(
+        event: LoadedAssetsEvent<String, com.hypixel.hytale.server.core.modules.entitystats.asset.EntityStatType,
+            com.hypixel.hytale.assetstore.map.IndexedLookupTableAssetMap<String,
+                com.hypixel.hytale.server.core.modules.entitystats.asset.EntityStatType>>
+    ) {
+        if (!started || event.isInitial) return
+        refreshRegistrySnapshots()
+    }
+
+    /** Re-snapshots stat types + damage-cause attribution and re-warms the dashboard catalog. */
+    private fun refreshRegistrySnapshots() {
+        try {
+            codecScanner.initStatTypes(modSourceTracker)
+            if (::dashboardBridge.isInitialized) dashboardBridge.invalidateCache()
+        } catch (e: Exception) {
+            logger.atWarning().withCause(e).log("ItemForge: registry refresh after asset reload failed")
+        }
+    }
+
+    /** Handles LoadedAssetsEvent for CraftingRecipe assets — see [AssetLoadListener.onRecipesLoaded]. */
+    private fun handleRecipesLoaded(
+        event: LoadedAssetsEvent<String, CraftingRecipe, DefaultAssetMap<String, CraftingRecipe>>
+    ) {
+        if (!started) return
+        try {
+            assetLoadListener.onRecipesLoaded(event)
+        } catch (e: Exception) {
+            logger.atSevere().withCause(e).log("Error handling LoadedAssetsEvent<CraftingRecipe>")
         }
     }
 
@@ -544,6 +612,7 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
         // 1. Snapshot state BEFORE reload
         val previousIds = configManager.itemOverrides.getOverriddenItemIds()
         val previousOverrides = configManager.itemOverrides.getSnapshot()
+        val previousRecipes = configManager.recipeOverrides.getSnapshot()
 
         // 2. Re-read config files from disk
         val configSummary = configManager.reloadAll()
@@ -568,10 +637,23 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
             if (overrideEngine.revertItem(itemId)) reverted++
         }
 
-        // 6. Apply new and changed overrides
+        // 6a. CHANGED overrides are rebuilt from the ORIGINAL snapshot + the new override
+        // (finding #33). Merging the new override onto the already-overridden live item kept
+        // any value the admin had deleted from the file until restart; deepMerge only adds.
         var applied = 0
-        val toApply = added + changed
         val itemMap = Item.getAssetMap()
+        val changedWithOriginal = changed.filter { originalsCache.has(it) }
+        if (changedWithOriginal.isNotEmpty()) {
+            val snapshots = changedWithOriginal.associateWith { id ->
+                configManager.itemOverrides.getOverride(id)?.let {
+                    runCatching { BsonDocument.parse(it.toString()) }.getOrNull()
+                }
+            }.filterValues { it != null }
+            applied += overrideEngine.batchRestoreSnapshots(snapshots).size
+        }
+
+        // 6b. Apply NEW overrides (and any changed one with no original snapshot — none expected).
+        val toApply = added + (changed - changedWithOriginal.toSet())
         val modifiedItems = mutableListOf<Item>()
 
         for (itemId in toApply) {
@@ -598,9 +680,15 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
             committer.commitItems(modifiedItems)
         }
 
+        // 7b. Recipes (finding #32): the reload used to re-read recipes.json into memory and
+        // apply nothing, so "edit the JSON, reload, see it live" was false for recipes.
+        val recipeSummary = reloadRecipeOverrides(previousRecipes)
+        benchRegistry.init() // the docs always promised this on reload (finding #37)
+        materialIndex.invalidate()
+
         // 8. Refresh held ItemStacks for all modified/reverted items.
         // Uses Universe.get().getWorlds() internally — works across all worlds.
-        val allAffectedIds = (toApply + removed)
+        val allAffectedIds = (toApply + changedWithOriginal + removed)
         if (allAffectedIds.isNotEmpty()) {
             try {
                 inventoryRefresher.refreshItemStacks(allAffectedIds)
@@ -622,9 +710,39 @@ class ItemForgePlugin(init: JavaPluginInit) : JavaPlugin(init) {
         }
 
         val summary = "Reloaded: $applied applied, $reverted reverted, " +
-            "${currentIds.size - changed.size - added.size} unchanged"
+            "${currentIds.size - changed.size - added.size} unchanged; recipes: $recipeSummary"
         logger.atInfo().log(summary)
         return summary
+    }
+
+    /**
+     * Diff-applies recipe overrides after [ConfigManager.reloadAll] re-read recipes.json.
+     * Recipe overrides are full replacements, so an added or changed one is simply applied;
+     * a removed one is reverted to its original, or deleted when ItemForge created it (the item
+     * generates no recipe of its own — same test as EditorBridge.reset).
+     */
+    private fun reloadRecipeOverrides(previous: Map<String, com.google.gson.JsonObject>): String {
+        val current = configManager.recipeOverrides.getSnapshot()
+        var applied = 0
+        var reverted = 0
+
+        for (recipeId in previous.keys - current.keys) {
+            val ownerItem = Item.getAssetMap().assetMap.values.firstOrNull {
+                runCatching { CraftingRecipe.generateIdFromItemRecipe(it, 0) }.getOrNull() == recipeId
+            }
+            val ok = if (ownerItem != null && !ownerItem.hasRecipesToGenerate()) {
+                recipeOverrideEngine.deleteRecipe(recipeId)
+            } else {
+                recipeOverrideEngine.revertRecipe(recipeId)
+            }
+            if (ok) reverted++
+        }
+        for ((recipeId, json) in current) {
+            if (previous[recipeId]?.toString() == json.toString()) continue // unchanged
+            val bson = runCatching { BsonDocument.parse(json.toString()) }.getOrNull() ?: continue
+            if (recipeOverrideEngine.applyAndSync(recipeId, bson)) applied++
+        }
+        return "$applied applied, $reverted reverted"
     }
 
     // ── Startup Override Application ────────────────────────────────────

@@ -4,11 +4,13 @@ import com.google.gson.JsonObject
 import com.hypixel.hytale.assetstore.event.LoadedAssetsEvent
 import com.hypixel.hytale.assetstore.map.DefaultAssetMap
 import com.hypixel.hytale.logger.HytaleLogger
+import com.hypixel.hytale.server.core.asset.type.item.config.CraftingRecipe
 import com.hypixel.hytale.server.core.asset.type.item.config.Item
 import me.itemforge.config.ConfigManager
 import me.itemforge.core.AssetCommitter
 import me.itemforge.core.OriginalsCache
 import me.itemforge.core.OverrideEngine
+import me.itemforge.core.RecipeOverrideEngine
 import me.itemforge.metadata.MaterialIndex
 import me.itemforge.metadata.ModSourceTracker
 import me.itemforge.metadata.TagCache
@@ -61,7 +63,11 @@ class AssetLoadListener(
     /** Nullable — set after dashboard bridge is created (startup order). */
     var dashboardBridge: me.itemforge.vuetale.DashboardBridge? = null,
     /** Nullable — set after material index is created. Invalidated on asset reload. */
-    var materialIndex: MaterialIndex? = null
+    var materialIndex: MaterialIndex? = null,
+    /** Re-applies recipe overrides the engine regenerated over (see [onRecipesLoaded]). */
+    var recipeOverrideEngine: RecipeOverrideEngine? = null,
+    /** Rebuilt after runtime recipe loads (see [onRecipesLoaded]). */
+    var benchRegistry: me.itemforge.metadata.BenchRegistry? = null
 ) {
 
     /**
@@ -120,6 +126,57 @@ class AssetLoadListener(
         // Invalidate caches — item stats/names may have changed from asset reload
         dashboardBridge?.invalidateCache()
         materialIndex?.invalidate()
+    }
+
+    /**
+     * Handles LoadedAssetsEvent for CraftingRecipe assets: re-applies our recipe overrides when
+     * someone else loads over them (review finding #13).
+     *
+     * ## Why this exists
+     * On every `LoadedAssetsEvent<Item>` the engine's `CraftingPlugin.onItemAssetLoad` (0.8.0,
+     * CraftingPlugin.java:159-182) regenerates each loaded item's GENERATED recipes
+     * (`<Item>_Recipe_Generated_N`) and `loadAssets` them under `DEFAULT_PACK_KEY`, replacing
+     * whatever was live — including our override. Every item save, batch op, `/itemforge reload`
+     * or mod reload of that item therefore silently reverted an edited generated recipe until
+     * restart. A mod reload of recipe files does the same to any recipe.
+     *
+     * ## How
+     * - Skip the boot load (`isInitial`): `applySavedRecipeOverrides` covers startup.
+     * - Skip loads that ARE our recipe commit ([AssetCommitter.committingRecipes], per thread).
+     *   An ITEM commit does not count: the regeneration happens inside it, on the same thread.
+     * - Re-apply on [AssetCommitter.deferredExecutor], i.e. after this load returns, never by
+     *   starting a second CraftingRecipe load from inside this one's event dispatch.
+     */
+    fun onRecipesLoaded(
+        event: LoadedAssetsEvent<String, CraftingRecipe, DefaultAssetMap<String, CraftingRecipe>>
+    ) {
+        if (event.isInitial) return
+        if (committer.committingRecipes) return
+
+        // A runtime recipe load can bring a bench no recipe used before (a mod reload): rebuild
+        // the bench dropdown's registry off this thread (finding #37). Cheap, swap-published.
+        benchRegistry?.let { registry -> committer.deferredExecutor.execute { registry.init() } }
+
+        val engine = recipeOverrideEngine ?: return
+
+        val store = configManager.recipeOverrides
+        val ids = event.loadedAssets.keys.filter { store.hasOverride(it) }
+        if (ids.isEmpty()) return
+
+        committer.deferredExecutor.execute {
+            var reapplied = 0
+            for (recipeId in ids) {
+                // Re-read at run time: the override may have been reset in the meantime.
+                val json = store.getOverride(recipeId) ?: continue
+                val bson = jsonObjectToBson(json) ?: continue
+                if (engine.applyAndSync(recipeId, bson)) reapplied++
+            }
+            if (reapplied > 0) {
+                logger?.atInfo()?.log(
+                    "Re-applied %d recipe override(s) the engine had reloaded over", reapplied
+                )
+            }
+        }
     }
 
     // ── Conversion ──────────────────────────────────────────────────────

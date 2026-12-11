@@ -347,10 +347,12 @@ class EditorPayloadAssembler(
         val recipe = CraftingRecipe.getAssetMap().getAsset(recipeId)
 
         // No recipe asset → offer a blank, creatable recipe. The crafting system's source
-        // of truth is the CraftingRecipe asset map, NOT the item's RecipesToGenerate field
-        // (verified: CraftingPlugin.onItemAssetLoad only READS that field once at item-load to
-        // seed the map). So registering a fresh recipe asset for an item that never had one
-        // makes it craftable — the identical loadAssets pipeline we use to edit recipes.
+        // of truth is the CraftingRecipe asset map, NOT the item's RecipesToGenerate field.
+        // CraftingPlugin.onItemAssetLoad reads that field to seed the map on EVERY
+        // LoadedAssetsEvent<Item> (ours included, 0.8.0 CraftingPlugin.java:159-182) — not just
+        // once — which is why AssetLoadListener.onRecipesLoaded re-applies our recipe overrides
+        // after it. An item with no generated recipe is untouched by it, so registering a fresh
+        // recipe asset for such an item makes it craftable and it stays.
         // Returning a non-null template here is what makes the Recipe tab appear for these items.
         if (recipe == null) {
             return buildBlankRecipeTemplate(recipeId)

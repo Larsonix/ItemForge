@@ -213,6 +213,10 @@ object ValueFormatter {
      * - 100.0 → "100"
      */
     fun formatNumber(value: Double): String {
+        // NaN / Infinity: toBigDecimal() throws NumberFormatException, and this runs for every
+        // numeric field's effect text at editor open — one such value on a mod item broke that
+        // item's editor (finding #46).
+        if (!value.isFinite()) return value.toString()
         return if (value == value.toLong().toDouble()) {
             value.toLong().toString()
         } else {

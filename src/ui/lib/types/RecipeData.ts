@@ -16,6 +16,8 @@ export interface RecipeInput {
   quantity: number
   /** Resolved display name (from ItemNameResolver or formatted ResourceTypeId). */
   displayName: string
+  /** Item-tag wildcard (0.8.0 MaterialQuantity ItemTag). Absent/null when itemId/resourceTypeId is used. */
+  itemTag?: string | null
 }
 
 /** A single bench requirement entry */
@@ -85,7 +87,15 @@ export interface RecipeChanges {
   /** Per-index input changes (quantity-only, backward compat). Mutually exclusive with inputsFull. */
   inputs?: Record<number, Partial<{ itemId: string | null; resourceTypeId: string | null; quantity: number }>>
   /** Full input list replacement. Used when inputs are added, removed, or materials changed. */
-  inputsFull?: Array<{ itemId: string | null; resourceTypeId: string | null; quantity: number }>
+  inputsFull?: Array<{
+    itemId: string | null
+    resourceTypeId: string | null
+    itemTag: string | null
+    quantity: number
+    /** Position in the live recipe this row came from (null = new). The server merges onto that
+     *  entry so keys the editor does not show (Metadata, future keys) survive. */
+    originalIndex: number | null
+  }>
   outputQuantity?: number
   timeSeconds?: number
   knowledgeRequired?: boolean
@@ -98,7 +108,15 @@ export interface RecipeChanges {
    * it removes ALL bench requirements, which makes the recipe uncraftable
    * (verified: CraftingManager.isValidBenchForRecipe rejects recipes with no bench).
    */
-  benchesFull?: Array<{ type: string; benchId: string; categories: string[]; requiredTierLevel: number }>
+  benchesFull?: Array<{
+    type: string
+    benchId: string
+    categories: string[]
+    requiredTierLevel: number
+    /** Position in the live recipe this row came from (null = new). The server merges onto that
+     *  entry while the bench id is unchanged, so RequiredAugmentTags (0.8.0) survives. */
+    originalIndex: number | null
+  }>
 }
 
 /** Material search result from bridge searchMaterials() */
@@ -107,8 +125,8 @@ export interface MaterialSearchResult {
   id: string
   /** Human-readable display name */
   displayName: string
-  /** "item" for specific items, "resource" for ResourceTypeId wildcards */
-  type: 'item' | 'resource'
+  /** "item" for specific items, "resource" for ResourceTypeId wildcards, "tag" for ItemTag wildcards */
+  type: 'item' | 'resource' | 'tag'
 }
 
 /** Local representation of a recipe input during editing (supports add/remove/modify) */
@@ -119,6 +137,8 @@ export interface LocalInput {
   itemId: string | null
   /** Resource type wildcard. null if using itemId. */
   resourceTypeId: string | null
+  /** Item-tag wildcard (0.8.0). null unless the input matches by tag. */
+  itemTag: string | null
   /** Amount required. Always >= 1. */
   quantity: number
   /** Resolved display name for the UI */

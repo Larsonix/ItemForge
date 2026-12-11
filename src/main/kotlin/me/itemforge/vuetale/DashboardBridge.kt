@@ -187,7 +187,14 @@ class DashboardBridge(
     private data class RecipeUndoContext(
         val recipeIds: List<String>,
         val target: me.itemforge.core.ScaleTarget,
-        val timestamp: java.time.Instant
+        val timestamp: java.time.Instant,
+        /**
+         * Each recipe's override as it was BEFORE the batch (deep copy), or null when it had none.
+         * Undo restores exactly this (finding #27): the old undo reverted every recipe to its
+         * ORIGINAL, erasing recipe edits the admin had made by hand before the batch. Same model
+         * as the weapon-damage undo's pre-batch snapshots.
+         */
+        val preBatch: Map<String, com.google.gson.JsonObject?>
     )
 
     /**
@@ -691,7 +698,7 @@ class DashboardBridge(
     /**
      * Updates a single item's entry in the cached dashboard payload.
      *
-     * Called from [EditorBridge] after async save/reset/resetField completes —
+     * Called from [EditorBridge] after async save/reset completes —
      * by that point, [OverrideEngine.applyAndSync] or [revertItem] has already
      * updated the item in the asset map, so re-extracting stats yields current values.
      *
@@ -861,7 +868,7 @@ class DashboardBridge(
                 }
                 ui.setData("editor", payloadJson)
                 ui.navigate("@itemforge/pages/Editor")
-                editorBridge.onEditorOpened(playerId)
+                editorBridge.onEditorOpened(playerId, itemId)
             }
 
             // Return immediately — V8 is freed; navigate happens off-thread when the scan completes.
@@ -1153,8 +1160,15 @@ class DashboardBridge(
      * client-side after this one-time fetch). Cached per field; the cache is
      * cleared whenever overrides change ([invalidateCache] / [updateCachedItem]).
      *
-     * Runs synchronously on V8 (~one targeted encode per item). Returns
-     * `{ success, values: { id: number } }`.
+     * NEVER computes on the V8 thread (finding #29). The first request for a field schedules the
+     * one-encode-per-item scan on [warmExecutor] (the thread that already encodes every item for
+     * the dashboard warm) and answers `{ success, pending: true }` at once; the page asks again
+     * shortly (a JS timer, the same pattern as the recipe search) and gets
+     * `{ success, values: { id: value } }` once the cache holds it. Computing inline used to hold
+     * the world thread — handleDataEvent blocks it on the V8 call — while thousands of items
+     * (7,771 item files on 0.8.0) were encoded: the freeze class the off-tick warm was built to
+     * remove. Results are not pushed with setData on purpose: an async setData triggered by a
+     * bridge callback is the Bug #5 race (structural rebuild → client disconnect).
      */
     fun fieldValues(fieldId: String?): String {
         plugin.v8Watchdog.recordBridgeCall("fieldValues", fieldId ?: "null")
@@ -1164,18 +1178,54 @@ class DashboardBridge(
             val cached = fieldValueCache[fieldId]
             if (cached != null) return gson.toJson(mapOf("success" to true, "values" to cached))
 
-            val values = HashMap<String, Any>()
-            for ((id, item) in Item.getAssetMap().assetMap) {
-                val v = extractTypedFieldValue(item, fieldId) ?: continue
-                values[id] = v
+            if (fieldValuesInFlight.add(fieldId)) {
+                warmExecutor.execute {
+                    try {
+                        val values = HashMap<String, Any>()
+                        // Snapshot so a concurrent mod reload can't tear the iteration (as runWarm).
+                        for ((id, item) in ArrayList(Item.getAssetMap().assetMap.entries)) {
+                            val v = try { extractTypedFieldValue(item, fieldId) } catch (_: Throwable) { null } ?: continue
+                            values[id] = v
+                        }
+                        fieldValueCache[fieldId] = values
+                    } catch (t: Throwable) {
+                        logger.atWarning().withCause(t).log("fieldValues scan failed for '%s'", fieldId)
+                    } finally {
+                        fieldValuesInFlight.remove(fieldId)
+                    }
+                }
             }
-            fieldValueCache[fieldId] = values
-            gson.toJson(mapOf("success" to true, "values" to values))
+            gson.toJson(mapOf("success" to true, "pending" to true))
         } catch (e: Exception) {
             logger.atWarning().withCause(e).log("fieldValues failed for '%s'", fieldId)
             gson.toJson(mapOf("success" to false, "error" to (e.message ?: "scan failed")))
         }
     }
+
+    /**
+     * The dashboard rows of [idsJson] as the server holds them now. Every save, batch, undo and
+     * reset refreshes the server's copy ([updateCachedItem]), but an OPEN dashboard keeps the list it
+     * was opened with: after a batch its footer still said "1 modified" with 5 modified, and the
+     * table kept old values (seen in game, 2026-12-10). The page asks for the touched rows on a
+     * short timer after a batch — the same JS-timer → bridge-read pattern as [fieldValues] — since a
+     * setData pushed from a bridge-triggered async path is the Bug #5 race. A read of the cached
+     * payload only: cheap and safe on the V8 thread.
+     */
+    fun itemEntries(idsJson: String?): String {
+        plugin.v8Watchdog.recordBridgeCall("itemEntries")
+        return try {
+            val ids = if (idsJson.isNullOrBlank()) emptySet() else parseStringList(idsJson).toHashSet()
+            val payload = cachedPayload
+                ?: return gson.toJson(mapOf("success" to false, "error" to "Dashboard data not ready"))
+            gson.toJson(mapOf("success" to true, "items" to payload.items.filter { it.id in ids }))
+        } catch (e: Exception) {
+            logger.atWarning().withCause(e).log("itemEntries failed")
+            gson.toJson(mapOf("success" to false, "error" to (e.message ?: "read failed")))
+        }
+    }
+
+    /** Field ids whose value scan is running on [warmExecutor] (one scan per field at a time). */
+    private val fieldValuesInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /**
      * Typed extractor for an arbitrary catalog field ID. Returns the value as the
@@ -1379,7 +1429,14 @@ class DashboardBridge(
                     val rid = resolveRecipeId(id)
                     if (rid != null && recipeStore.hasOverride(rid)) {
                         recipeStore.removeOverride(rid)
-                        plugin.recipeOverrideEngine.revertRecipe(rid)
+                        // A recipe ItemForge CREATED (the item generates none) has no original to
+                        // revert to: delete it, exactly as EditorBridge.reset does (finding #28).
+                        val item = Item.getAssetMap().getAsset(id)
+                        if (item != null && !item.hasRecipesToGenerate()) {
+                            plugin.recipeOverrideEngine.deleteRecipe(rid)
+                        } else {
+                            plugin.recipeOverrideEngine.revertRecipe(rid)
+                        }
                     }
                     if (had) resetIds.add(id)
                 }
@@ -1485,10 +1542,12 @@ class DashboardBridge(
             // ── V8 phase: encode (version-gated → must be on V8) + persist override ──
             val recipeStore = plugin.configManager.recipeOverrides
             val toApply = ArrayList<Pair<String, BsonDocument>>()
+            val preBatch = HashMap<String, com.google.gson.JsonObject?>()
             for (id in itemIds) {
                 val rid = resolveRecipeId(id) ?: continue
                 val scaled = plugin.batchRecipeEngine.scaleToBson(rid, scalePercent, tgt) ?: continue
                 val json = com.google.gson.JsonParser.parseString(scaled.toJson()).asJsonObject
+                if (rid !in preBatch) preBatch[rid] = recipeStore.getOverride(rid) // before we overwrite it
                 recipeStore.saveOverride(rid, json) // recipe overrides are full-replacement
                 toApply.add(rid to scaled)
             }
@@ -1506,7 +1565,7 @@ class DashboardBridge(
                     }
                     undoBuffers.remove(playerId)
                     wdmgUndoBuffers.remove(playerId)
-                    recipeUndoBuffers[playerId] = RecipeUndoContext(recipeIds, tgt, java.time.Instant.now())
+                    recipeUndoBuffers[playerId] = RecipeUndoContext(recipeIds, tgt, java.time.Instant.now(), preBatch)
                     plugin.auditLogger.logBatchRecipe(playerId, ok, "SCALE ${tgt.name}", "$scalePercent%")
                     invalidateCache()
                     logger.atInfo().log("Batch recipe scale by %s: %d recipes (%s %s%%)", playerId, ok, tgt.name, scalePercent)
@@ -1580,8 +1639,17 @@ class DashboardBridge(
                     try {
                         val recipeStore = plugin.configManager.recipeOverrides
                         for (rid in recipeCtx.recipeIds) {
-                            plugin.recipeOverrideEngine.revertRecipe(rid)
-                            recipeStore.removeOverride(rid)
+                            val before = recipeCtx.preBatch[rid]
+                            if (before != null) {
+                                // Had a hand edit before the batch → put THAT back, live + config.
+                                recipeStore.saveOverride(rid, before)
+                                plugin.recipeOverrideEngine.applyAndSync(rid, BsonDocument.parse(before.toString()))
+                            } else {
+                                // No override before the batch → back to the original. Config
+                                // first, so the recipe listener finds nothing to re-apply.
+                                recipeStore.removeOverride(rid)
+                                plugin.recipeOverrideEngine.revertRecipe(rid)
+                            }
                         }
                         plugin.auditLogger.logBatchUndo(playerId, recipeCtx.recipeIds.size, "recipe:${recipeCtx.target.name}")
                         invalidateCache()

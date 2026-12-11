@@ -20,7 +20,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * ## Why a once-per-JVM guard
  *
  * The [HStats] constructor schedules a recurring report on the server-global
- * `HytaleServer.SCHEDULED_EXECUTOR` and exposes no handle to cancel it. If
+ * scheduler (`HytaleServer.get().getTaskScheduler()` since engine 0.8.0, which removed
+ * `HytaleServer.SCHEDULED_EXECUTOR`) and exposes no handle to cancel it.
+ *
+ * ## Our one edit to the verbatim file
+ *
+ * [HStats] is the upstream copy (hstats-dev/HStatsExamplePlugin, commit 3e70322,
+ * 2026-08-15) with the package line changed and the two `SCHEDULED_EXECUTOR` calls
+ * replaced by `getTaskScheduler()` — the owner's decision of 2026-12-10, because the
+ * upstream copy does not link on 0.8.0. Nothing that is sent was touched. If
  * ItemForge is disabled and re-enabled (a full plugin reload), constructing it
  * again would stack a second reporter that runs forever — duplicating every
  * report. [started] ensures exactly one reporter per process. The unavoidable

@@ -51,28 +51,26 @@ class RecipeOverrideStore(
      * @return Number of recipe overrides loaded
      */
     fun load(): Int {
-        val json = readWithRecovery() ?: run {
-            logger?.atInfo()?.log("No recipe overrides found — starting fresh")
+        // Same recovery as ItemOverrideStore (finding #14) — see RecoveringReader.
+        val json = RecoveringReader.read(filePath, backupManager, logger) { content ->
+            val v = SchemaValidator.validateRecipeOverrides(content)
+            if (v.hasErrors) {
+                logger?.atSevere()?.log("Recipe override validation failed:")
+                v.errors.forEach { logger?.atSevere()?.log("  - $it") }
+            }
+            !v.hasErrors && runCatching { JsonParser.parseString(content).asJsonObject }.isSuccess
+        } ?: run {
+            logger?.atInfo()?.log("No usable recipe overrides found — starting fresh")
             return 0
         }
 
-        val validation = SchemaValidator.validateRecipeOverrides(json)
-        validation.warnings.forEach { logger?.atWarning()?.log(it) }
+        SchemaValidator.validateRecipeOverrides(json).warnings.forEach { logger?.atWarning()?.log(it) }
+        val root = JsonParser.parseString(json).asJsonObject // accepted above, so it parses
 
-        if (validation.hasErrors) {
-            logger?.atSevere()?.log("Recipe override validation failed:")
-            validation.errors.forEach { logger?.atSevere()?.log("  - $it") }
+        val migrated = migrateIfNeeded(root) ?: run {
+            RecoveringReader.quarantine(filePath, logger)
             return 0
         }
-
-        val root = try {
-            JsonParser.parseString(json).asJsonObject
-        } catch (e: Exception) {
-            logger?.atSevere()?.log("Failed to parse recipes.json: ${e.message}")
-            return 0
-        }
-
-        val migrated = migrateIfNeeded(root) ?: return 0
         return loadFromParsed(migrated)
     }
 
@@ -139,11 +137,13 @@ class RecipeOverrideStore(
     // ── Serialization ───────────────────────────────────────────────────
 
     private fun scheduleSave() {
-        val json = serialize()
-        debouncedWriter.schedule(filePath, json)
-
-        saveCount++
-        if (saveCount % SNAPSHOT_INTERVAL == 0) {
+        // Serialise and hand over under the lock — see ItemOverrideStore.scheduleSave (finding #15).
+        val snapshotDue = synchronized(lock) {
+            debouncedWriter.schedule(filePath, serialize())
+            saveCount++
+            saveCount % SNAPSHOT_INTERVAL == 0
+        }
+        if (snapshotDue) {
             debouncedWriter.flush()
             backupManager.createSnapshot(filePath)
         }
@@ -165,46 +165,6 @@ class RecipeOverrideStore(
     }
 
     // ── File I/O ────────────────────────────────────────────────────────
-
-    private fun readWithRecovery(): String? {
-        if (Files.exists(filePath)) {
-            try {
-                val content = Files.readString(filePath)
-                if (content.isNotBlank()) return content
-            } catch (e: IOException) {
-                logger?.atWarning()?.log("Failed to read $filePath: ${e.message}")
-            }
-        }
-
-        val tmpPath = filePath.resolveSibling("${filePath.fileName}.tmp")
-        if (Files.exists(tmpPath)) {
-            logger?.atWarning()?.log("Primary recipes.json missing/corrupt — trying .tmp recovery")
-            try {
-                val content = Files.readString(tmpPath)
-                if (content.isNotBlank()) {
-                    val validation = SchemaValidator.validateRecipeOverrides(content)
-                    if (!validation.hasErrors) {
-                        logger?.atInfo()?.log("Recovered recipes from .tmp file")
-                        return content
-                    }
-                }
-            } catch (_: IOException) { /* .tmp unreadable — fall through to backup recovery */ }
-        }
-
-        val baseName = filePath.fileName.toString().substringBeforeLast(".")
-        val backup = backupManager.findLatestBackup(baseName)
-        if (backup != null) {
-            try {
-                val content = Files.readString(backup)
-                if (content.isNotBlank()) {
-                    logger?.atInfo()?.log("Recovered recipes from backup: ${backup.fileName}")
-                    return content
-                }
-            } catch (_: IOException) { /* backup unreadable — fall through to return null (caller handles) */ }
-        }
-
-        return null
-    }
 
     private fun migrateIfNeeded(root: JsonObject): JsonObject? {
         return when (val result = migrationRunner.migrate(root, SchemaValidator.CURRENT_RECIPE_SCHEMA_VERSION)) {

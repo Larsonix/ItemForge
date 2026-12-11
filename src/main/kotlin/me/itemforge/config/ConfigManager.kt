@@ -111,7 +111,7 @@ class ConfigManager(
      */
     fun loadAll() {
         // 1. Plugin config (YAML)
-        pluginConfig = PluginConfig.load(configFile)
+        pluginConfig = PluginConfig.load(configFile, logger)
         logger.atInfo().log("Loaded plugin config from config.yml")
 
         // 2. Item overrides (JSON)
@@ -150,7 +150,7 @@ class ConfigManager(
         itemDebouncedWriter.flush()
         recipeDebouncedWriter.flush()
 
-        pluginConfig = PluginConfig.load(configFile)
+        pluginConfig = PluginConfig.load(configFile, logger)
         val itemCount = itemOverrides.reload()
         val recipeCount = recipeOverrides.reload()
 

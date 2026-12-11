@@ -32,7 +32,7 @@
  *
  * UX_DESIGN.md §4, ARCHITECTURE.md §7
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useData } from '@core/composables/useData'
 import { Common } from '@core/components/Common'
 import { Core } from '@core/components/core/index'
@@ -205,7 +205,42 @@ const indexTotal = computed<number>(() => {
   try { return JSON.parse(statusJson.value)?.total ?? 0 } catch { return 0 }
 })
 
-const allItems = computed<DashboardItem[]>(() => payload.value?.items ?? [])
+/**
+ * Rows the server re-read after a batch / undo / reset, by id, laid over the payload this page
+ * opened with. The open page never receives a new payload by itself (an async setData from a
+ * bridge path is the Bug #5 race), so without this the footer said "1 modified" with 5 modified
+ * and the table kept old values until the dashboard was reopened (seen in game, 2026-12-10).
+ * Cleared whenever a fresh payload arrives.
+ */
+const liveRows = ref<Record<string, DashboardItem>>({})
+watch(dashboardJson, () => { liveRows.value = {} })
+const allItems = computed<DashboardItem[]>(() => {
+  const items = payload.value?.items ?? []
+  const live = liveRows.value
+  return Object.keys(live).length === 0 ? items : items.map(i => live[i.id] ?? i)
+})
+
+/** Reads the current rows of [ids] from the server's copy and lays them over the payload. */
+function refreshRows(ids: string[]) {
+  if (ids.length === 0) return
+  try {
+    const resp = JSON.parse(globalThis.dashboardBridge.itemEntries(JSON.stringify(ids)))
+    if (resp.success && Array.isArray(resp.items)) {
+      const next = { ...liveRows.value }
+      for (const it of resp.items as DashboardItem[]) next[it.id] = it
+      liveRows.value = next
+      globalThis.itemForgeBridge.requestFlush()
+    }
+  } catch { /* keep the rows as they are; the next open brings fresh data */ }
+}
+/** The batch applies off the page's thread: read the touched rows a few times while it lands. */
+let rowTimers: ReturnType<typeof setTimeout>[] = []
+function scheduleRowRefresh(ids: string[]) {
+  rowTimers.forEach(t => clearTimeout(t))
+  rowTimers = [1000, 4000, 10000].map(ms => setTimeout(() => refreshRows(ids), ms))
+}
+/** The items of the last batch, for the rows its Undo changes back. */
+let lastBatchIds: string[] = []
 const modOptions = computed<string[]>(() => payload.value?.modOptions ?? [])
 
 /**
@@ -290,6 +325,9 @@ function onOverlayApplied(message: string, canUndo: boolean) {
   if (undoTimer) clearTimeout(undoTimer)
   // Auto-dismiss: 10s when an Undo is offered, 3s for a non-undoable confirmation.
   undoTimer = setTimeout(() => { batch.hideUndo(); globalThis.itemForgeBridge.requestFlush(); syncHostData() }, canUndo ? 10000 : 3000)
+  // Refresh the touched rows (footer count, table values) once the server has applied them.
+  lastBatchIds = batch.selectedArray.value.slice()
+  scheduleRowRefresh(lastBatchIds)
   // The batch is done — clear the selection so the next op starts fresh.
   batch.clearSelection()
   globalThis.itemForgeBridge.requestFlush()
@@ -298,6 +336,7 @@ function onOverlayApplied(message: string, canUndo: boolean) {
 }
 function onUndo() {
   globalThis.dashboardBridge.batchUndo(playerId.value)
+  scheduleRowRefresh(lastBatchIds)
   if (undoTimer) clearTimeout(undoTimer)
   batch.hideUndo()
   globalThis.itemForgeBridge.requestFlush()
@@ -410,9 +449,20 @@ let lastGridIds: string[] = []
 function syncGrid() {
   if (dash.viewMode.value !== 'grid') return
   const ids = dash.sortedItems.value.slice(0, GRID_NATIVE_CAP).map(i => i.id)
-  lastGridIds = ids
+  // The server push is debounced, so the client keeps showing the OLD grid for a moment. Keep
+  // mapping clicks through the old list until the new one has had time to land (finding #48);
+  // switching at once made a click in that window open whatever item now sits at that index.
+  pendingGridIds = ids
+  if (gridSwapTimer) clearTimeout(gridSwapTimer)
+  gridSwapTimer = setTimeout(() => { lastGridIds = pendingGridIds; gridSwapTimer = null }, GRID_PUSH_SETTLE_MS)
+  if (lastGridIds.length === 0) lastGridIds = ids // first fill: nothing older to protect
   globalThis.dashboardBridge.refreshGrid(playerId.value, JSON.stringify(ids))
 }
+/** Server-side push delay (DashboardBridge.GRID_PUSH_DELAY_MS = 90) plus a margin for the
+ *  packet to reach and redraw on the client. Clicks map through the old list until then. */
+const GRID_PUSH_SETTLE_MS = 300
+let pendingGridIds: string[] = []
+let gridSwapTimer: ReturnType<typeof setTimeout> | null = null
 
 // ── Data-driven filter dropdowns (perf) ─────────────────────────────────────
 // The field-filter (FieldPicker) and the mod filter push their option lists to static native
@@ -447,6 +497,18 @@ function onSlotClick(slotIndex: string) {
 function onClose() {
   globalThis.dashboardBridge.closeDashboard(playerId.value)
 }
+
+// Every timer stops with the page. A timer that outlived the dashboard fired into the next page
+// (an editor) and made the server send updates for elements the client no longer had, which
+// disconnects the player (measured in game, 2026-12-10). The server now drops such updates too
+// (VuetaleUIPage.emitIncremental); this keeps a clean unmount from leaving work behind. An Escape
+// dismiss skips the unmount on purpose (freeze guard), which is why the server-side check exists.
+onBeforeUnmount(() => {
+  rowTimers.forEach(t => clearTimeout(t))
+  for (const t of [undoTimer, searchTimeout, gridSwapTimer, statValueTimeout, fieldValuesTimer]) {
+    if (t) clearTimeout(t)
+  }
+})
 
 function onSortClick(column: string) {
   dash.toggleSort(column)
@@ -488,13 +550,31 @@ function onStatFieldChange(v: string) {
   dash.statFilter.value = v
   // Non-instant fields (anything not pre-extracted into the payload) need a one-time
   // server scan of their values; after that, filtering runs instantly from the cache.
-  if (v !== 'none' && !dash.isInstantField(v) && !dash.hasFieldValues(v)) {
-    try {
-      const resp = JSON.parse(globalThis.dashboardBridge.fieldValues(v))
-      if (resp.success && resp.values) dash.setFieldValues(v, resp.values)
-    } catch { /* leave empty → filter matches nothing until retried */ }
-  }
+  if (v !== 'none' && !dash.isInstantField(v) && !dash.hasFieldValues(v)) requestFieldValues(v, 0)
   onFilterChange()
+}
+
+/**
+ * Fetches a field's per-item values. The server scans OFF the tick (finding #29) and answers
+ * `pending` until the scan is done, so this asks again on a short timer — the same JS-timer →
+ * bridge-call pattern as the recipe search. Stops when the admin picks another field, or after
+ * ~30 s. (No server push: an async setData from a bridge callback is the Bug #5 race.)
+ */
+let fieldValuesTimer: ReturnType<typeof setTimeout> | null = null
+function requestFieldValues(fieldId: string, attempt: number) {
+  if (fieldValuesTimer) { clearTimeout(fieldValuesTimer); fieldValuesTimer = null }
+  if (dash.statFilter.value !== fieldId || dash.hasFieldValues(fieldId)) return
+  try {
+    const resp = JSON.parse(globalThis.dashboardBridge.fieldValues(fieldId))
+    if (resp.success && resp.values) {
+      dash.setFieldValues(fieldId, resp.values)
+      globalThis.itemForgeBridge.requestFlush()
+      return
+    }
+    if (resp.success && resp.pending && attempt < 75) {
+      fieldValuesTimer = setTimeout(() => requestFieldValues(fieldId, attempt + 1), 400)
+    }
+  } catch { /* leave empty → filter matches nothing until the field is picked again */ }
 }
 </script>
 
@@ -875,7 +955,7 @@ function onStatFieldChange(v: string) {
       v-if="batch.overlayOpen.value"
       :kind="batch.batchKind.value"
       :selected-ids="batch.selectedArray.value"
-      :player-id="playerId.value"
+      :player-id="playerId"
       @close="onOverlayClose"
       @applied="onOverlayApplied"
     />

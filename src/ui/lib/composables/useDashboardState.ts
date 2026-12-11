@@ -231,7 +231,8 @@ export function useDashboardState(allItems: ComputedRef<DashboardItem[]>): Dashb
               case '<':  return v < numVal
               case '>=': return v >= numVal
               case '<=': return v <= numVal
-              case '=':  return v === numVal
+              // Small tolerance (finding #53): stored values carry float noise (9.000001).
+              case '=':  return Math.abs(v - numVal) <= 1e-6 * Math.max(1, Math.abs(numVal))
               default:   return true
             }
           })

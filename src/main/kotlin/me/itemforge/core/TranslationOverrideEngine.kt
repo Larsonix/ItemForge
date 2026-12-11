@@ -134,8 +134,23 @@ class TranslationOverrideEngine(
     /** The stock (file-loaded) value for a translation key, or null if absent. */
     private fun stockMessage(key: String): String? = I18nModule.get()?.getMessage(DEFAULT_LANGUAGE, key)
 
-    /** The item's stock description text, empty when it has none. */
-    private fun stockLore(item: Item): String = stockMessage(item.descriptionTranslationKey) ?: ""
+    /**
+     * The item's stock description text, empty when it has none, with every `<msg key="…"/>`
+     * reference replaced by the text it points to. Hytale's language files let one entry borrow
+     * another (0.8.0: `Goblin_Painting_Portal_Replica.description = <msg key="server.items.
+     * Goblin_Painting_Portal.description"/>`); the client resolves it when drawing, but the editor
+     * showed the raw tag in the Lore box (seen in game, 2026-12-10). Other markup (`<i>`, `<item …/>`)
+     * is real formatting the admin may keep or edit, so it stays as written. A reference whose key has
+     * no text stays as it is, so nothing is silently lost.
+     */
+    private fun stockLore(item: Item): String = expandReferences(stockMessage(item.descriptionTranslationKey) ?: "", 0)
+
+    private fun expandReferences(text: String, depth: Int): String {
+        if (depth >= MAX_REFERENCE_DEPTH || !text.contains("<msg")) return text
+        return MSG_REFERENCE.replace(text) { m ->
+            stockMessage(m.groupValues[1])?.let { expandReferences(it, depth + 1) } ?: m.value
+        }
+    }
 
     /** Logs when an item's resolved key isn't its own unique key (shared/borrowed → edits bleed). */
     private fun warnIfBorrowed(itemId: String, key: String, which: String) {
@@ -150,5 +165,11 @@ class TranslationOverrideEngine(
 
     companion object {
         private const val DEFAULT_LANGUAGE = "en-US"
+
+        /** `<msg key="server.items.X.description"/>`: a language entry that borrows another's text. */
+        private val MSG_REFERENCE = Regex("""<msg\s+key="([^"]+)"\s*/>""")
+
+        /** References inside references are followed this deep; a loop stops here. */
+        private const val MAX_REFERENCE_DEPTH = 4
     }
 }

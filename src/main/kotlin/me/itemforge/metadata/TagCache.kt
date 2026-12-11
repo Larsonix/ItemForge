@@ -36,8 +36,13 @@ import com.hypixel.hytale.assetstore.AssetRegistry
  */
 class TagCache {
 
-    /** Tag key → set of possible values (e.g., "Type" → {"Armor", "Weapon", ...}). */
-    private val tagValues = HashMap<String, LinkedHashSet<String>>()
+    /**
+     * Tag key → set of possible values (e.g., "Type" → {"Armor", "Weapon", ...}). Concurrent
+     * (finding #40): [index] runs on the world thread on asset reload while the dashboard warm
+     * thread reads. Readers get copies, never the live sets. (Order was never relied on — the
+     * dashboard sorts its type list itself.)
+     */
+    private val tagValues = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
 
     /**
      * Scans all items and builds the tag catalog.
@@ -65,14 +70,14 @@ class TagCache {
      * Used to populate the Type filter dropdown in the dashboard.
      */
     fun getValuesForKey(key: String): Set<String> {
-        return tagValues[key] ?: emptySet()
+        return tagValues[key]?.toSet() ?: emptySet()
     }
 
     /**
      * Returns all known tag keys.
      * E.g., {"BranchType", "Family", "Material", "Spreadable", "SubType", "Type"}
      */
-    fun getAllTagKeys(): Set<String> = tagValues.keys
+    fun getAllTagKeys(): Set<String> = tagValues.keys.toSet()
 
     /**
      * Returns all item IDs that have the given tag.
@@ -135,7 +140,7 @@ class TagCache {
             if (key.contains("=")) continue
             if (values.isEmpty()) continue
 
-            val valueSet = tagValues.getOrPut(key) { LinkedHashSet() }
+            val valueSet = tagValues.computeIfAbsent(key) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
             for (v in values) {
                 valueSet.add(v)
             }

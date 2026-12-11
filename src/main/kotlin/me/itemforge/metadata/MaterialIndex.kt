@@ -98,6 +98,9 @@ class MaterialIndex(
         // Encode each recipe to BSON and extract unique ResourceTypeId values
         // from Input arrays. Same pattern as RecipeScanner.extractInputs().
         val resourceTypes = mutableSetOf<String>()
+        // Item tags used as recipe inputs (0.8.0 MaterialQuantity "ItemTag", e.g. Utility_Bag_Seed):
+        // offered as a third material kind so a tag input can be picked, not only kept (#44).
+        val itemTags = mutableSetOf<String>()
         val recipeCodec = codecScanner.recipeCodec
         val extraInfo = ExtraInfo.THREAD_LOCAL.get()
         val recipeMap = CraftingRecipe.getAssetMap()
@@ -112,6 +115,9 @@ class MaterialIndex(
                     val doc = element.asDocument()
                     doc["ResourceTypeId"]?.let {
                         if (it.bsonType == BsonType.STRING) resourceTypes.add(it.asString().value)
+                    }
+                    doc["ItemTag"]?.let {
+                        if (it.bsonType == BsonType.STRING) itemTags.add(it.asString().value)
                     }
                 }
             } catch (_: Exception) {
@@ -129,16 +135,26 @@ class MaterialIndex(
             ))
         }
 
-        // Sort: items first (alphabetical by displayName), then resources
+        for (tag in itemTags.sorted()) {
+            result.add(MaterialEntry(
+                id = tag,
+                displayName = "Tag: $tag",
+                type = "tag",
+                searchText = "tag ${tag.lowercase()} ${ValueFormatter.formatFieldName(tag).lowercase()}"
+            ))
+        }
+
+        // Sort: items first (alphabetical by displayName), then resources and tags
         result.sortWith(compareBy({ it.type != "item" }, { it.displayName.lowercase() }))
 
         entries = result
         built = true
 
         logger?.atInfo()?.log(
-            "MaterialIndex: indexed %d items + %d resource types = %d entries",
+            "MaterialIndex: indexed %d items + %d resource types + %d item tags = %d entries",
             result.count { it.type == "item" },
             resourceTypes.size,
+            itemTags.size,
             result.size
         )
     }

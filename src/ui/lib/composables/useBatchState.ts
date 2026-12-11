@@ -19,7 +19,7 @@ import { ref, computed, type Ref, type ComputedRef } from 'vue'
 import type { DashboardItem } from '../types/DashboardPayload'
 
 /** A batch is EITHER a stat op OR a recipe op — never both (clean single-path undo). */
-export type BatchKind = 'stat' | 'recipe'
+export type BatchKind = 'stat' | 'recipe' | 'reset'
 
 export interface BatchStateResult {
   selectedIds: Ref<Set<string>>

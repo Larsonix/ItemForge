@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicLong
  * **nothing reports it**: no exception, no log line, no failed build. The editor simply shows
  * fewer fields than it should, which looks like a design choice rather than a defect.
  *
- * Identity is a fair fast path — verified against `Codec.java` at 0.5.9 and 0.6.0-pre.9, those
+ * Identity is a fair fast path — re-verified against `Codec.java` on 0.8.1 (2026-12-11), those
  * really are shared `static final` instances. But the codec classes are public and
  * instantiable (`new FloatCodec()`), so nothing in the engine's contract *promises* a field
  * codec is the shared instance. One engine refactor that builds per-field codecs would break
@@ -66,8 +66,11 @@ object CodecTypes {
 
     private val logger = HytaleLogger.forEnclosingClass()
 
-    /** How many resolutions each layer answered. Read by the health report / EngineProbe. */
-    private val layerHits = Array(4) { AtomicLong() }
+    /**
+     * How many resolutions each layer answered. Read by the health report / EngineProbe.
+     * Index 0 identity, 1 type, 2 class name, 3 enum, 4 formatted number (Hytale 0.8+).
+     */
+    private val layerHits = Array(5) { AtomicLong() }
 
     /**
      * Codec classes seen on a real field that no layer could map, with an occurrence count.
@@ -99,6 +102,9 @@ object CodecTypes {
         if (childCodec == null) return null
 
         identity(childCodec)?.let { layerHits[0].incrementAndGet(); return it }
+        if (isNumberCodec(childCodec)) {
+            (byType(childCodec) ?: bySimpleName(childCodec))?.let { layerHits[4].incrementAndGet(); return it }
+        }
         byType(childCodec)?.let { layerHits[1].incrementAndGet(); warnOnFallback(childCodec, "type"); return it }
         bySimpleName(childCodec)?.let { layerHits[2].incrementAndGet(); warnOnFallback(childCodec, "class-name"); return it }
 
@@ -118,6 +124,24 @@ object CodecTypes {
         HytaleCodec.BOOLEAN, HytaleCodec.NULLABLE_BOOLEAN -> ValueType.BOOLEAN
         HytaleCodec.STRING -> ValueType.STRING
         else -> null
+    }
+
+    /**
+     * Layer 1b — a number codec of its own, which Hytale 0.8.0 made a documented part of the
+     * engine: `NumberCodec` ("A number codec can have a `UIEditor.FormattedNumber` that applies by
+     * default to each field that uses it"), with `new IntegerCodec(format)` and the same for every
+     * number type. Such a field is not the shared singleton by design, so it is the expected shape,
+     * counted apart, and not the "codec layer moved" warning (which fired on every 0.8 boot,
+     * 2026-12-10). Found by the superclass's simple name, so no class reference is needed on an
+     * engine that predates it.
+     */
+    private fun isNumberCodec(c: Any): Boolean {
+        var k: Class<*>? = c.javaClass.superclass
+        while (k != null) {
+            if (k.simpleName == "NumberCodec") return true
+            k = k.superclass
+        }
+        return false
     }
 
     /** Layer 2 — concrete codec type, so a freshly constructed instance still resolves. */

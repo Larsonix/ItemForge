@@ -238,10 +238,25 @@ class V8Watchdog(
                 // remains alive and can execute new scripts afterward.
                 runtime.terminateExecution()
 
-                logger.atWarning().log(
-                    "V8 execution terminated. Server resumed. " +
-                    "The active editor page may need to be closed and reopened."
-                )
+                // terminateExecution only interrupts RUNNING JavaScript (finding #17). If the V8
+                // thread is parked in Java (waiting on a lock or a future — e.g. a V8 ↔ world-thread
+                // wait), there is no script to interrupt and nothing is freed; the stall repeats.
+                // Say which case this is instead of always announcing "Server resumed".
+                val top = threadSnapshot?.let { runCatching { it.stackTrace.firstOrNull() }.getOrNull() }
+                val parkedInJava = top != null && !top.className.contains("javet", ignoreCase = true) &&
+                    (top.className.startsWith("jdk.internal.misc.Unsafe") ||
+                        top.className.startsWith("java.util.concurrent") || top.methodName == "park")
+                if (parkedInJava) {
+                    logger.atSevere().log(
+                        "The editor thread is stuck waiting in Java (%s.%s) and cannot be stopped. If this " +
+                            "happens again, restart the server and send this log to the ItemForge author.",
+                        top.className, top.methodName
+                    )
+                } else {
+                    logger.atWarning().log(
+                        "A slow editor script was stopped. Close and reopen the editor if it stops responding."
+                    )
+                }
             } catch (e: Exception) {
                 logger.atSevere().withCause(e).log(
                     "V8Watchdog: terminateExecution() failed — server may remain frozen"

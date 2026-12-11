@@ -86,34 +86,32 @@ class ItemOverrideStore(
      * @return Number of item overrides loaded
      */
     fun load(): Int {
-        val json = readWithRecovery()
+        // Recovery (finding #14): primary → .tmp → backups newest-first, first VALID one wins; an
+        // invalid primary is copied aside first so a later save can never destroy it.
+        val json = RecoveringReader.read(filePath, backupManager, logger) { content ->
+            val v = SchemaValidator.validateItemOverrides(content)
+            if (v.hasErrors) {
+                logger?.atSevere()?.log("Item override validation failed:")
+                v.errors.forEach { logger?.atSevere()?.log("  - $it") }
+            }
+            !v.hasErrors && runCatching { JsonParser.parseString(content).asJsonObject }.isSuccess
+        }
 
         if (json == null) {
-            logger?.atInfo()?.log("No item overrides found — starting fresh")
+            logger?.atInfo()?.log("No usable item overrides found — starting fresh")
             return 0
         }
 
-        // Validate
-        val validation = SchemaValidator.validateItemOverrides(json)
-        validation.warnings.forEach { logger?.atWarning()?.log(it) }
-
-        if (validation.hasErrors) {
-            logger?.atSevere()?.log("Item override validation failed:")
-            validation.errors.forEach { logger?.atSevere()?.log("  - $it") }
-            logger?.atSevere()?.log("Starting with empty overrides. Fix the file and /itemforge reload.")
-            return 0
-        }
-
-        // Parse
-        val root = try {
-            JsonParser.parseString(json).asJsonObject
-        } catch (e: Exception) {
-            logger?.atSevere()?.log("Failed to parse items.json: ${e.message}")
-            return 0
-        }
+        SchemaValidator.validateItemOverrides(json).warnings.forEach { logger?.atWarning()?.log(it) }
+        val root = JsonParser.parseString(json).asJsonObject // accepted above, so it parses
 
         // Migrate if needed
-        val migrated = migrateIfNeeded(root) ?: return 0
+        val migrated = migrateIfNeeded(root) ?: run {
+            // Starting empty here would let the next save overwrite a file we could not read
+            // (e.g. one written by a newer ItemForge). Keep a copy first.
+            RecoveringReader.quarantine(filePath, logger)
+            return 0
+        }
 
         // Extract overrides
         return loadFromParsed(migrated)
@@ -251,42 +249,23 @@ class ItemOverrideStore(
         }
     }
 
-    /**
-     * Removes a specific field from an item's override.
-     *
-     * If the override becomes empty after removal, removes the entire entry.
-     *
-     * @param itemId The item's asset ID
-     * @param fieldKey The top-level PascalCase field key to remove
-     */
-    fun removeField(itemId: String, fieldKey: String) {
-        val changed = synchronized(lock) {
-            val override = overrides[itemId] ?: return
-            override.remove(fieldKey)
-            if (override.size() == 0) {
-                overrides.remove(itemId)
-            }
-            true
-        }
-
-        if (changed) {
-            scheduleSave()
-        }
-    }
-
     // ── Serialization ───────────────────────────────────────────────────
 
     /**
      * Serializes the current in-memory state to JSON and schedules a debounced write.
      */
     private fun scheduleSave() {
-        val json = serialize()
-        debouncedWriter.schedule(filePath, json)
+        // Serialise AND hand over under the store lock (finding #15): otherwise two saves on two
+        // threads can each serialise, then schedule in the opposite order, and the OLDER snapshot
+        // becomes the pending write that reaches disk.
+        val snapshotDue = synchronized(lock) {
+            debouncedWriter.schedule(filePath, serialize())
+            saveCount++
+            saveCount % SNAPSHOT_INTERVAL == 0
+        }
 
-        // Periodic snapshot
-        saveCount++
-        if (saveCount % SNAPSHOT_INTERVAL == 0) {
-            // Snapshot is of the file on disk — flush first
+        // Periodic snapshot (of the file on disk — flush first). Outside the lock: file I/O.
+        if (snapshotDue) {
             debouncedWriter.flush()
             backupManager.createSnapshot(filePath)
         }
@@ -314,61 +293,6 @@ class ItemOverrideStore(
     }
 
     // ── File I/O ────────────────────────────────────────────────────────
-
-    /**
-     * Reads the override file with corruption recovery.
-     *
-     * Tries: primary file → .tmp file (interrupted write) → latest backup.
-     * Returns null if nothing readable exists.
-     */
-    private fun readWithRecovery(): String? {
-        // Tier 1: Primary file
-        if (Files.exists(filePath)) {
-            try {
-                val content = Files.readString(filePath)
-                if (content.isNotBlank()) return content
-            } catch (e: IOException) {
-                logger?.atWarning()?.log("Failed to read $filePath: ${e.message}")
-            }
-        }
-
-        // Tier 2: Temp file from interrupted atomic write
-        val tmpPath = filePath.resolveSibling("${filePath.fileName}.tmp")
-        if (Files.exists(tmpPath)) {
-            logger?.atWarning()?.log("Primary config missing/corrupt — trying .tmp recovery file")
-            try {
-                val content = Files.readString(tmpPath)
-                if (content.isNotBlank()) {
-                    // Validate before using — the .tmp may be incomplete
-                    val validation = SchemaValidator.validateItemOverrides(content)
-                    if (!validation.hasErrors) {
-                        logger?.atInfo()?.log("Recovered from .tmp file")
-                        return content
-                    }
-                }
-            } catch (e: IOException) {
-                logger?.atWarning()?.log("Failed to read .tmp recovery file: ${e.message}")
-            }
-        }
-
-        // Tier 3: Latest backup
-        val baseName = filePath.fileName.toString().substringBeforeLast(".")
-        val backup = backupManager.findLatestBackup(baseName)
-        if (backup != null) {
-            logger?.atWarning()?.log("Primary and .tmp both failed — trying backup: ${backup.fileName}")
-            try {
-                val content = Files.readString(backup)
-                if (content.isNotBlank()) {
-                    logger?.atInfo()?.log("Recovered from backup: ${backup.fileName}")
-                    return content
-                }
-            } catch (e: IOException) {
-                logger?.atSevere()?.log("Backup also unreadable: ${e.message}")
-            }
-        }
-
-        return null
-    }
 
     /**
      * Runs migration if the schema version is older than current.

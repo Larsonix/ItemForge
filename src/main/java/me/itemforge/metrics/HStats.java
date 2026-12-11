@@ -33,25 +33,34 @@ import java.util.concurrent.TimeUnit;
 public class HStats {
 
     private final String URL_BASE = "https://api.hstats.dev/api/";
-    private final boolean DEBUG = false;
+    private final boolean DEBUG = false; // This is for development purposes only
+
+    private final int CONNECT_TIMEOUT_MS = 5000;
+    private final int READ_TIMEOUT_MS = 5000;
 
     private final String modUUID;
     private final String modVersion;
     private final String serverUUID;
 
+    /**
+     * Initializes HStats for your mod.
+     *
+     * @param modUUID    The unique UUID of your mod. You can find this by creating an account on hstats.dev and registering your mod.
+     * @param modVersion The current version of your mod. This is determined by you.
+     */
     public HStats(String modUUID, String modVersion) {
         this.modUUID = modUUID;
         this.modVersion = modVersion;
 
+        // Get or create the server UUID
         this.serverUUID = getServerUUID();
         if (this.serverUUID == null) {
             System.out.println("[HStats] Metrics are disabled on this server.");
-            return;
+            return; // Metrics disabled by server owner
         }
 
-        logMetrics();
-        addModToServer();
-        HytaleServer.SCHEDULED_EXECUTOR.scheduleAtFixedRate(this::logMetrics, 5, 5, TimeUnit.MINUTES);
+        HytaleServer.get().getTaskScheduler().scheduleAtFixedRate(this::logMetrics, 0, 5, TimeUnit.MINUTES);
+        HytaleServer.get().getTaskScheduler().execute(this::addModToServer);
     }
 
     public HStats(String modUUID) {
@@ -105,12 +114,15 @@ public class HStats {
     }
 
     private void sendRequest(String urlString, Map<String, String> arguments) {
+        HttpURLConnection http = null;
         try {
             URL url = URI.create(urlString).toURL();
-            HttpURLConnection http = (HttpURLConnection) url.openConnection();
+            http = (HttpURLConnection) url.openConnection();
 
             http.setRequestMethod("POST");
             http.setDoOutput(true);
+            http.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            http.setReadTimeout(READ_TIMEOUT_MS);
             http.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
 
             StringJoiner sj = new StringJoiner("&");
@@ -127,21 +139,29 @@ public class HStats {
                 os.write(out);
             }
 
-            int code = http.getResponseCode();
+            int code = http.getResponseCode(); // forces request to actually send
             InputStream is = (code >= 200 && code < 300) ? http.getInputStream() : http.getErrorStream();
             String body = (is != null) ? new String(is.readAllBytes(), StandardCharsets.UTF_8) : "";
 
-            if (DEBUG)
-                System.out.println("Metrics POST -> " + code + " " + body);
+            if (DEBUG) System.out.println("Metrics POST -> " + code + " " + body);
 
             http.disconnect();
         } catch (Exception e) {
-            // pass
+            if (DEBUG)
+                System.out.println("[HStats] Metrics request failed: " + e.getMessage());
+        } finally {
+            if (http != null) {
+                http.disconnect();
+            }
         }
     }
 
     private int getOnlinePlayerCount() {
-        return Universe.get().getPlayerCount();
+        try {
+            return Universe.get() != null ? Universe.get().getPlayerCount() : 0;
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
 }

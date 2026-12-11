@@ -158,8 +158,16 @@ const boolText = computed(() => {
  * For simple fields, emits scalar number.
  */
 function onNumberInput(value: string) {
-  const n = props.field.valueType === 'INTEGER' ? parseInt(value, 10) : parseFloat(value)
-  if (isNaN(n)) return
+  // Strict parse (finding #43). parseFloat("12abc") was 12, and an erased box returned early,
+  // so the last partial number typed ("1" of "15") stayed pending and was saved while the box
+  // looked empty. Now an empty/invalid box emits null = "no change to this field", which
+  // Editor.onFieldChanged turns into dropping the pending entry.
+  const text = value.trim()
+  const n = text === '' ? NaN : Number(text)
+  if (!Number.isFinite(n) || (props.field.valueType === 'INTEGER' && !Number.isInteger(n))) {
+    emit('change', props.field.id, null)
+    return
+  }
 
   if (isModifier.value) {
     emit('change', props.field.id, { amount: n, calculationType: currentCalcType.value })

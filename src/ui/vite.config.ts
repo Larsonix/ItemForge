@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
-import { readdirSync, existsSync } from 'fs'
+import { readdirSync, existsSync, rmSync, statSync } from 'fs'
 
 /**
  * Vuetale UI build configuration for ItemForge.
@@ -81,8 +81,27 @@ const HYTALE_ELEMENTS = new Set([
   'Image', 'DynamicImage', 'Sprite', 'HyvatarImage',
 ])
 
+/**
+ * Deletes compiled .js / .js.map files left by earlier builds before this build writes new ones
+ * (finding #49). `emptyOutDir` stays false on purpose: the output folder also holds an untracked
+ * `manifest.json`, which this only-code cleanup leaves alone. Without it, renamed chunks and a
+ * page that became a component (pages/BatchEditOverlay.js, May 2026) kept shipping in the jar.
+ */
+function removeStaleOutput() {
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return
+    for (const name of readdirSync(dir)) {
+      const p = resolve(dir, name)
+      if (statSync(p).isDirectory()) walk(p)
+      else if (/\.js(\.map)?$/.test(name)) rmSync(p)
+    }
+  }
+  return { name: 'itemforge-remove-stale-output', buildStart() { walk(OUTPUT_DIR) } }
+}
+
 export default defineConfig({
   plugins: [
+    removeStaleOutput(),
     vue({
       template: {
         compilerOptions: {

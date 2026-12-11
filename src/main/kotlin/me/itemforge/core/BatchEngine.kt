@@ -7,6 +7,8 @@ import me.itemforge.scanner.FieldDefinition
 import me.itemforge.scanner.ValueType
 import me.itemforge.util.BsonHelper
 import me.itemforge.util.InteractionVarsBson
+import me.itemforge.util.NumberRounding
+import me.itemforge.vuetale.editor.OverrideBsonBuilder
 import org.bson.BsonDocument
 import com.hypixel.hytale.logger.HytaleLogger
 
@@ -161,9 +163,15 @@ class BatchEngine(
 
             // Only numeric (Path-A) fields reach here — weapon-damage undo is snapshot-based
             // (DashboardBridge.batchUndo → OverrideEngine.batchRestoreSnapshots).
-            val overrideBson = BsonHelper.buildNestedBson(
-                field, BsonHelper.kotlinToBson(preValue, ValueType.DOUBLE)
-            )
+            // Re-encode with the field's REAL type, as applyToItem does (finding #34): a fixed
+            // DOUBLE stored an integer field (MaxStack, ItemLevel, MaxDurability on some items)
+            // back as 64.0 in items.json. DOUBLE stays the fallback when the field can't be found.
+            val fieldDef = findField(item, field)
+            val overrideBson = if (fieldDef != null) {
+                overrideFor(itemId, fieldDef, preValue)
+            } else {
+                BsonHelper.buildNestedBson(field, BsonHelper.kotlinToBson(preValue, ValueType.DOUBLE))
+            }
             val ok = overrideEngine.applyWithoutSync(itemId, overrideBson)
             val result = BatchItemResult(
                 itemId = itemId,
@@ -272,9 +280,7 @@ class BatchEngine(
 
         val newValue = computeNewValue(oldValue.toDouble(), operation, operand)
 
-        // Build override BSON for this field
-        val bsonValue = BsonHelper.kotlinToBson(newValue, fieldDef.valueType)
-        val overrideBson = BsonHelper.buildNestedBson(fieldId, bsonValue)
+        val overrideBson = overrideFor(itemId, fieldDef, newValue)
 
         val success = overrideEngine.applyWithoutSync(itemId, overrideBson)
 
@@ -299,12 +305,8 @@ class BatchEngine(
     // sync via OverrideEngine.batchApplyOverrides (no per-item broadcast).
 
     /** Operation as a per-attack value transform. */
-    private fun opTransform(operation: BatchOperation, operand: Double): (Double) -> Double = when (operation) {
-        BatchOperation.SCALE -> { v -> v * (operand / 100.0) }
-        BatchOperation.SET -> { _ -> operand }
-        BatchOperation.ADD -> { v -> v + operand }
-        BatchOperation.SUBTRACT -> { v -> v - operand }
-    }
+    private fun opTransform(operation: BatchOperation, operand: Double): (Double) -> Double =
+        { v -> computeNewValue(v, operation, operand) }
 
     /** SET on a specific (non-All) type may CREATE it on attacks that lack it. */
     private fun createsMissing(operation: BatchOperation, dmgType: String): Boolean =
@@ -383,6 +385,18 @@ class BatchEngine(
     private fun dmgTypeLabel(dmgType: String): String =
         if (dmgType == InteractionVarsBson.ALL_TYPES) "any" else dmgType
 
+    /**
+     * The override for one numeric field, built by the editor's own builder so the batch and the
+     * single-item save write the same shape (finding #31, measured in game 2026-12-10). A stat
+     * modifier (`Armor.StatModifiers.Health`) is stored as a list, `[{Amount, CalculationType}]`;
+     * the batch used to write a bare number there, and the engine's decode refused the whole
+     * component ("Failed to decode 'Armor'"), so every armor batch applied 0 of N. The builder
+     * also keeps a stat's 2nd+ modifiers (finding #8). A plain field is converted by its real type,
+     * as before (finding #34).
+     */
+    private fun overrideFor(itemId: String, fieldDef: FieldDefinition, value: Double): BsonDocument =
+        OverrideBsonBuilder.build(itemId, mapOf(fieldDef.id to fieldDef), mapOf(fieldDef.id to value), codecScanner)
+
     private fun findField(item: Item, fieldId: String): FieldDefinition? {
         val fields = codecScanner.scan(item)
         return fields.find { it.id == fieldId }
@@ -393,18 +407,20 @@ class BatchEngine(
         operation: BatchOperation,
         operand: Double
     ): Double {
-        return when (operation) {
+        val raw = when (operation) {
             BatchOperation.SCALE -> oldValue * (operand / 100.0)
             BatchOperation.SET -> operand
             BatchOperation.ADD -> oldValue + operand
             BatchOperation.SUBTRACT -> oldValue - operand
         }
+        return NumberRounding.forStorage(raw)
     }
 
     companion object {
         /** Catalog id prefix for normalized weapon damage ("@wdmg.Physical", "@wdmg.Fire", …). */
         const val WDMG_PREFIX = "@wdmg."
     }
+
 }
 
 /**

@@ -135,7 +135,8 @@ class RecipeScanner(private val codecScanner: CodecScanner) {
                 itemId = itemId,
                 resourceTypeId = resourceTypeId,
                 quantity = quantity,
-                displayName = displayName
+                displayName = displayName,
+                itemTag = itemTag
             ))
         }
 

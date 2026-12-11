@@ -600,11 +600,14 @@ class OverrideEngine(
             // InteractionVars/Interactions always need Path B
             if (key == "InteractionVars" || key == "Interactions") return false
 
-            // Quality requires Path B: the codec stores a string qualityId, but
-            // processConfig() (Item.java:1178-1179) resolves it to an integer
-            // qualityIndex used in the network packet (toPacket line 710).
-            // processConfig only runs via afterDecode — Path A's in-place decode
-            // skips it, leaving qualityIndex stale until server restart.
+            // Quality requires Path B: the codec stores a string qualityId, and
+            // Item.processConfig() resolves it to the item's integer qualityIndex
+            // (re-verified on 0.8.1, Item.java:1204-1307, the `qualityId != null` block),
+            // which the network packet sends. processConfig only runs via afterDecode —
+            // Path A's in-place decode skips it, leaving qualityIndex stale until restart.
+            // (There is also a PER-STACK quality, ItemStack.qualityIndexOverride, present since
+            // the 0.7 line (javap on 0.7.7, 2026-12-11); that is
+            // instance state, untouched by asset overrides — InventoryRefresher keeps it.)
             if (key == "Quality") return false
 
             // Look up the field in the codec

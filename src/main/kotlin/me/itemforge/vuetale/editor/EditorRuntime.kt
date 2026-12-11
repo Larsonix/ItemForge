@@ -1,5 +1,6 @@
 package me.itemforge.vuetale.editor
 
+import me.itemforge.metadata.ItemNameResolver
 import me.itemforge.provider.StackEditContext
 import me.itemforge.scanner.FieldDefinition
 import java.util.UUID
@@ -17,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong
  * ## Why this exists
  *
  * The editor's threading correctness depends on there being exactly ONE of each executor:
- * - [asyncExecutor] serializes ALL async work (asset-field save apply, reset/resetField revert,
+ * - [asyncExecutor] serializes ALL async work (asset-field save apply, reset revert,
  *   recipe commit, async payload build). If any handler created its own executor, that
  *   serialization guarantee would silently break.
  * - [v8Executor] is the single Vuetale V8 executor used for deferred flushes and payload re-pushes.
@@ -57,7 +58,7 @@ class EditorRuntime {
      * Cleared on close ([me.itemforge.vuetale.EditorBridge.closePage]) and
      * [me.itemforge.vuetale.EditorBridge.onPlayerDisconnect].
      *
-     * NOT cleared on reset or resetField — the cache contains codec metadata (valueType,
+     * NOT cleared on reset — the cache contains codec metadata (valueType,
      * constraints, readOnly) that is determined by the codec structure, not by override values.
      * This metadata remains valid after revert, and keeping it prevents Bug #3 (heavy codec scan on
      * V8 thread) if the admin saves new changes in the same editor session after a reset.
@@ -71,6 +72,50 @@ class EditorRuntime {
      * (data class). No cross-thread mutation of values.
      */
     val fieldCache = ConcurrentHashMap<String, Map<String, FieldDefinition>>()
+
+    /** player id → the item id that player's editor has open. Drives per-item cache release. */
+    val openItemByPlayer = ConcurrentHashMap<String, String>()
+
+    /**
+     * Tells the admin in chat that a change they saved did not reach the game (finding #23).
+     * The editor answers "Saved!" before the background apply runs; when that apply then fails, the
+     * only trace used to be the server log. A chat line goes straight to the player's connection
+     * (PlayerRef.sendMessage writes the packet), never through the Vuetale page, so it cannot touch
+     * the V8/world-thread hazards the page updates have. Best-effort: offline → nothing.
+     */
+    fun tellApplyFailed(playerId: String, itemId: String) = tell(playerId, applyFailedText(itemId))
+
+    /** Sends one chat line to [playerId] if online. Safe from any thread; best-effort. */
+    fun tell(playerId: String, text: String) {
+        runCatching {
+            val ref = com.hypixel.hytale.server.core.universe.Universe.get()
+                .getPlayer(UUID.fromString(playerId)) ?: return
+            ref.sendMessage(com.hypixel.hytale.server.core.Message.raw(text))
+        }
+    }
+
+    /**
+     * The chat line for [tellApplyFailed]. Wording approved by the owner through Realtext
+     * (2026-12-10); names the item as players see it ("Iron Sword"), not its asset id.
+     */
+    fun applyFailedText(itemId: String): String =
+        "Your change to ${ItemNameResolver.resolve(itemId)} is saved but could not be applied. " +
+            "Check the server log before restarting."
+
+    /** The chat line when a per-item save finds a different item in hand (finding #25). Same approval. */
+    fun notHoldingText(itemId: String): String =
+        "You must be holding ${ItemNameResolver.resolve(itemId)} to apply this change. Hold it and save again."
+
+    /**
+     * Releases [playerId]'s editor: drops ITS item's [fieldCache] entry only when no other player
+     * still has that item open (finding #22). The old code called `fieldCache.clear()`, emptying
+     * every admin's cache whenever any one admin closed or disconnected, so the next save by another
+     * admin re-ran the heavy codec scan on the V8 thread — the Bug #3 cost this cache exists to avoid.
+     */
+    fun releaseEditor(playerId: String) {
+        val itemId = openItemByPlayer.remove(playerId) ?: return
+        if (!openItemByPlayer.containsValue(itemId)) fieldCache.remove(itemId)
+    }
 
     /**
      * Active per-stack (Inspect Mode) edit sessions, keyed by player UUID.

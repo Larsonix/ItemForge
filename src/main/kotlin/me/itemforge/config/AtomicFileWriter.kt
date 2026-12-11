@@ -48,8 +48,11 @@ import java.nio.file.StandardCopyOption
  * Thread-safe: no mutable state. Multiple threads can call [write] concurrently
  * for different paths. Same-path concurrent writes should be serialized by the
  * caller (DebouncedWriter handles this).
+ *
+ * `open` only so a test can wrap [write] and count overlapping calls: that is the one way to
+ * prove DebouncedWriter serialises its flushes (an unserialised race rarely corrupts a file).
  */
-class AtomicFileWriter {
+open class AtomicFileWriter {
 
     /**
      * Writes [content] to [path] atomically (best-effort).
@@ -60,7 +63,7 @@ class AtomicFileWriter {
      * @param content The string content to write
      * @throws IOException if all three tiers fail
      */
-    fun write(path: Path, content: String) {
+    open fun write(path: Path, content: String) {
         // Ensure parent directory exists (first write after install, migration, etc.)
         val parent = path.parent
         if (parent != null) {

@@ -90,6 +90,7 @@ class RecipeSaveHandler(
                 val success = plugin.recipeOverrideEngine.applyAndSync(recipeId, recipeBson)
                 if (!success) {
                     logger.atWarning().log("EditorBridge: async recipe save failed for '%s'", recipeId)
+                    runtime.tellApplyFailed(playerId, itemId)
                     return@runAsync
                 }
                 plugin.dashboardBridge.invalidateCache()
@@ -97,6 +98,7 @@ class RecipeSaveHandler(
                 logger.atInfo().log("Recipe %s for '%s' by %s", if (isCreate) "created" else "saved", recipeId, playerId)
             } catch (e: Exception) {
                 logger.atSevere().withCause(e).log("EditorBridge: async recipe save failed for '%s'", recipeId)
+                runtime.tellApplyFailed(playerId, itemId)
             }
         }, runtime.asyncExecutor)
     }
@@ -168,21 +170,27 @@ class RecipeSaveHandler(
 
         // Full input replacement (add/remove/material changes).
         // Takes precedence over per-index inputs — they are mutually exclusive.
+        //
+        // MERGE, not rebuild (review findings #20/#44). Each UI row carries `originalIndex` (its
+        // position in the live recipe the editor was opened on). When that row still names the same
+        // material, the saved entry starts from a COPY of the original document, so every key we do
+        // not edit survives: `Metadata`, and any key a future engine adds. A new or re-pointed row
+        // starts empty (the old metadata belonged to the old material). All three material kinds
+        // are supported: ItemId, ResourceTypeId and ItemTag (MaterialQuantity.CODEC, re-verified on 0.8.1).
         @Suppress("UNCHECKED_CAST")
         val inputsFull = changes["inputsFull"] as? List<Map<String, Any>>
         if (inputsFull != null) {
+            val originals = bson["Input"]?.takeIf { it.isArray }?.asArray()?.toList() ?: emptyList()
             val newArray = org.bson.BsonArray()
             for (input in inputsFull) {
-                val doc = org.bson.BsonDocument()
-                val itemId = input["itemId"] as? String
-                val resourceTypeId = input["resourceTypeId"] as? String
-                // Mutually exclusive: set one, skip the other
-                when {
-                    itemId != null && itemId.isNotBlank() ->
-                        doc.put("ItemId", org.bson.BsonString(itemId))
-                    resourceTypeId != null && resourceTypeId.isNotBlank() ->
-                        doc.put("ResourceTypeId", org.bson.BsonString(resourceTypeId))
-                    else -> continue // Skip incomplete entries (no material selected)
+                val material = materialOf(input) ?: continue // incomplete row (no material picked)
+                val orig = (input["originalIndex"] as? Number)?.toInt()
+                    ?.let { originals.getOrNull(it) }
+                    ?.takeIf { it.isDocument }?.asDocument()
+                val doc = if (orig != null && materialOf(orig) == material) {
+                    orig.clone()
+                } else {
+                    org.bson.BsonDocument().apply { put(material.first, org.bson.BsonString(material.second)) }
                 }
                 val qty = (input["quantity"] as? Number)?.toInt()?.coerceAtLeast(1) ?: 1
                 doc.put("Quantity", org.bson.BsonInt32(qty))
@@ -209,19 +217,15 @@ class RecipeSaveHandler(
                         (fieldChanges["quantity"] as? Number)?.let {
                             inputDoc.put("Quantity", org.bson.BsonInt32(it.toInt()))
                         }
-                        // Material ID change: set one, clear the other
-                        if (fieldChanges.containsKey("itemId")) {
-                            val newId = fieldChanges["itemId"] as? String
+                        // Material change: set the new key, clear the other material keys AND the
+                        // metadata (it described the old material).
+                        for ((uiKey, bsonKey) in MATERIAL_KEYS) {
+                            if (!fieldChanges.containsKey(uiKey)) continue
+                            val newId = fieldChanges[uiKey] as? String
                             if (newId != null && newId.isNotBlank()) {
-                                inputDoc.put("ItemId", org.bson.BsonString(newId))
-                                inputDoc.remove("ResourceTypeId")
-                            }
-                        }
-                        if (fieldChanges.containsKey("resourceTypeId")) {
-                            val newId = fieldChanges["resourceTypeId"] as? String
-                            if (newId != null && newId.isNotBlank()) {
-                                inputDoc.put("ResourceTypeId", org.bson.BsonString(newId))
-                                inputDoc.remove("ItemId")
+                                MATERIAL_KEYS.forEach { (_, k) -> inputDoc.remove(k) }
+                                inputDoc.remove("Metadata")
+                                inputDoc.put(bsonKey, org.bson.BsonString(newId))
                             }
                         }
                     }
@@ -233,31 +237,32 @@ class RecipeSaveHandler(
         // Takes precedence over the per-index `benches` path — mutually exclusive,
         // exactly like inputsFull/inputs above.
         //
-        // Re-verified against CraftingRecipe.CODEC at 0.6.0-pre.9 on 2026-08-27: a BenchRequirement
+        // Re-verified against CraftingRecipe.CODEC on 0.8.1 on 2026-12-11: a BenchRequirement
         // needs Type (BenchType enum, Validators.nonNull) + Id (String, Validators.nonNull);
         // Categories and RequiredTierLevel are optional. The BenchRequirement array still has NO
         // nonEmptyArray validator, so an empty array is legal — it removes all bench requirements,
         // making the recipe uncraftable (CraftingManager.isValidBenchForRecipe). Every claim the
         // old 0.5.3 note made still holds.
         //
-        // ⚠ KNOWN GAP, found during the Update-6 audit. 0.6.0-pre.9 adds a fifth optional key,
-        // `RequiredAugmentTags` (Codec.STRING_ARRAY), which ItemForge does not know about. Because
-        // this path REPLACES the whole BenchRequirement array from UI values rather than merging
-        // into the original, editing benches on a recipe that uses that key would silently drop it.
-        //
-        // Not fixed here, deliberately: no vanilla asset in the current mirror uses it (grepped all
-        // of ../Assets/, 0 hits), so there is nothing to lose today, and the correct fix is to
-        // preserve unknown keys by merging against the original bench document rather than
-        // enumerating the ones we know — a real change to a save path, which should not ship
-        // without a play-test. Revisit when there is a server to test on; a merge-based rewrite
-        // would also make this forward-compatible with any future bench field automatically.
+        // MERGE, not rebuild (review finding #19). 0.8.0's BenchRequirement has a fifth key,
+        // `RequiredAugmentTags` (STRING_ARRAY), used by 57 vanilla item files (Goblin paintings,
+        // furniture…). Rebuilding each entry from the four keys the UI knows silently deleted it.
+        // Each UI row now carries `originalIndex`; while the row still names the SAME bench id, the
+        // saved entry starts from a copy of the original document, so augment tags and any future
+        // key survive. A new row, or one switched to a different bench, starts empty: augment tags
+        // name augments of the old bench and would be wrong on another one.
         @Suppress("UNCHECKED_CAST")
         val benchesFull = changes["benchesFull"] as? List<Map<String, Any>>
         if (benchesFull != null) {
+            val originals = bson["BenchRequirement"]?.takeIf { it.isArray }?.asArray()?.toList() ?: emptyList()
             val newArray = org.bson.BsonArray()
             for (bench in benchesFull) {
                 val benchId = (bench["benchId"] as? String)?.takeIf { it.isNotBlank() } ?: continue
-                val doc = org.bson.BsonDocument()
+                val orig = (bench["originalIndex"] as? Number)?.toInt()
+                    ?.let { originals.getOrNull(it) }
+                    ?.takeIf { it.isDocument }?.asDocument()
+                    ?.takeIf { (it["Id"]?.takeIf { v -> v.isString }?.asString()?.value) == benchId }
+                val doc = orig?.clone() ?: org.bson.BsonDocument()
 
                 // Type: prefer the value the UI sent; fall back to the registry's type
                 // for this bench id; final fallback to "Crafting" (the codec default).
@@ -275,7 +280,7 @@ class RecipeSaveHandler(
                     for (cat in cats) {
                         if (cat is String && cat.isNotBlank()) catArray.add(org.bson.BsonString(cat))
                     }
-                    if (catArray.isNotEmpty()) doc.put("Categories", catArray)
+                    if (catArray.isNotEmpty()) doc.put("Categories", catArray) else doc.remove("Categories")
                 }
 
                 val tier = (bench["requiredTierLevel"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
@@ -327,5 +332,26 @@ class RecipeSaveHandler(
                 }
             }
         }
+    }
+
+    private companion object {
+        /** UI key → MaterialQuantity BSON key, for the three mutually exclusive material kinds. */
+        val MATERIAL_KEYS = listOf(
+            "itemId" to "ItemId",
+            "resourceTypeId" to "ResourceTypeId",
+            "itemTag" to "ItemTag"
+        )
+
+        /** The (BSON key, value) of the material a UI input row names, or null when it names none. */
+        fun materialOf(input: Map<String, Any>): Pair<String, String>? =
+            MATERIAL_KEYS.firstNotNullOfOrNull { (uiKey, bsonKey) ->
+                (input[uiKey] as? String)?.takeIf { it.isNotBlank() }?.let { bsonKey to it }
+            }
+
+        /** The (BSON key, value) of the material an Input document names, or null. */
+        fun materialOf(doc: org.bson.BsonDocument): Pair<String, String>? =
+            MATERIAL_KEYS.firstNotNullOfOrNull { (_, bsonKey) ->
+                doc[bsonKey]?.takeIf { it.isString }?.asString()?.value?.let { bsonKey to it }
+            }
     }
 }

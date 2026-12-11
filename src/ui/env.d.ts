@@ -13,7 +13,6 @@ declare module '*.vue' {
 declare interface ItemForgeBridge {
   save(playerId: string, itemId: string, changesJson: string): string
   reset(playerId: string, itemId: string): string
-  resetField(playerId: string, itemId: string, fieldId: string): string
   closePage(playerId: string): void
   searchMaterials(query: string): string
   requestFlush(): void

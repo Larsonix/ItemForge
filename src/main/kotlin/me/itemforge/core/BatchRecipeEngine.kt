@@ -115,11 +115,11 @@ class BatchRecipeEngine(
     ): List<RecipeFieldChange> {
         return when (target) {
             ScaleTarget.INPUTS -> {
-                val inputArray = bson.getArray("Input") ?: return emptyList()
+                val inputArray = bson.optArray("Input") ?: return emptyList()
                 inputArray.mapNotNull { input ->
                     if (!input.isDocument) return@mapNotNull null
                     val doc = input.asDocument()
-                    val qty = doc.getInt32("Quantity")?.value ?: return@mapNotNull null
+                    val qty = doc.optInt32("Quantity") ?: return@mapNotNull null
                     RecipeFieldChange(
                         label = materialLabel(doc),
                         oldValue = qty.toDouble(),
@@ -129,7 +129,7 @@ class BatchRecipeEngine(
             }
 
             ScaleTarget.TIME -> {
-                val time = bson.getDouble("TimeSeconds")?.value ?: return emptyList()
+                val time = bson.optNumber("TimeSeconds") ?: return emptyList()
                 listOf(
                     RecipeFieldChange(
                         label = "Craft Time (s)",
@@ -152,12 +152,12 @@ class BatchRecipeEngine(
     ): Boolean {
         return when (target) {
             ScaleTarget.INPUTS -> {
-                val inputArray = bson.getArray("Input") ?: return false
+                val inputArray = bson.optArray("Input") ?: return false
                 var changed = false
                 for (input in inputArray) {
                     if (!input.isDocument) continue
                     val doc = input.asDocument()
-                    val qty = doc.getInt32("Quantity")?.value ?: continue
+                    val qty = doc.optInt32("Quantity") ?: continue
                     doc.put("Quantity", BsonInt32(scaleQuantity(qty, scalePercent)))
                     changed = true
                 }
@@ -165,7 +165,7 @@ class BatchRecipeEngine(
             }
 
             ScaleTarget.TIME -> {
-                val time = bson.getDouble("TimeSeconds")?.value ?: return false
+                val time = bson.optNumber("TimeSeconds") ?: return false
                 bson.put("TimeSeconds", BsonDouble(scaleTime(time, scalePercent)))
                 true
             }
@@ -181,9 +181,43 @@ class BatchRecipeEngine(
         Math.max(0.1, time * scalePercent / 100.0)
 
     private fun materialLabel(inputDoc: BsonDocument): String =
-        inputDoc.getString("ItemId")?.value
-            ?: inputDoc.getString("ResourceTypeId")?.value
+        inputDoc.optString("ItemId")
+            ?: inputDoc.optString("ResourceTypeId")
+            ?: inputDoc.optString("ItemTag")?.let { "Tag: $it" }
             ?: "Unknown"
+
+    // ── Null-safe BSON readers (finding #45) ──────────────────────────────
+    // org.bson's getArray/getInt32/getDouble/getString THROW when the key is absent
+    // (throwIfKeyAbsent), so the `?.`/`?:` this file used after them never ran. The worst case was
+    // materialLabel: getString("ItemId") threw on every ResourceTypeId input, so any recipe with a
+    // resource input failed its preview ("Preview failed") and was skipped by apply.
+    // Same operator-get pattern as RecipeScanner's readers.
+
+    private fun BsonDocument.optArray(key: String): org.bson.BsonArray? =
+        this[key]?.takeIf { it.isArray }?.asArray()
+
+    /** Quantity is an int with codec default 1 when absent. */
+    private fun BsonDocument.optInt32(key: String): Int? =
+        this[key].let { v ->
+            when {
+                v == null -> 1
+                v.isInt32 -> v.asInt32().value
+                v.isDouble -> v.asDouble().value.toInt()
+                else -> null
+            }
+        }
+
+    private fun BsonDocument.optNumber(key: String): Double? =
+        this[key]?.let { v ->
+            when {
+                v.isDouble -> v.asDouble().value
+                v.isInt32 -> v.asInt32().value.toDouble()
+                else -> null
+            }
+        }
+
+    private fun BsonDocument.optString(key: String): String? =
+        this[key]?.takeIf { it.isString }?.asString()?.value
 
     private fun skipReason(target: ScaleTarget): String = when (target) {
         ScaleTarget.INPUTS -> "Recipe has no inputs to scale"

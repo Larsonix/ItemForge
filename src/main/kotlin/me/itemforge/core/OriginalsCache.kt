@@ -35,8 +35,10 @@ import org.bson.BsonDocument
  *
  * ## Thread Safety
  *
- * Accessed from the server thread only (during LoadedAssetsEvent, editor open,
- * and revert operations). No concurrent access expected — no locking needed.
+ * Concurrent. The old note said "server thread only", which was false: captures and reverts run
+ * on the editor worker, the batch worker, the /itemforge reload command thread and the world
+ * thread (mod reloads), and the V8 thread reads it for "was:" values (review finding #4).
+ * [capture] keeps "first snapshot wins" with `putIfAbsent`.
  *
  * @param itemCodec The Item BuilderCodec (from CodecScanner.itemCodec)
  */
@@ -45,7 +47,7 @@ class OriginalsCache(
 ) {
 
     /** Item ID → pre-override BSON snapshot. */
-    private val cache = HashMap<String, BsonDocument>()
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, BsonDocument>()
 
     /**
      * Captures the current state of an item as a BSON snapshot.
@@ -72,7 +74,7 @@ class OriginalsCache(
         // null means "not set" in the codec system.
         val snapshot = itemCodec.encode(item, extraInfo)
 
-        cache[itemId] = snapshot
+        cache.putIfAbsent(itemId, snapshot) // a racing capture may have won — the first stays
     }
 
     /**

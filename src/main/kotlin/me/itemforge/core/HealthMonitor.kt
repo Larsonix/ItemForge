@@ -17,7 +17,7 @@ import me.itemforge.scanner.CodecScanner
  *
  * - Item and CraftingRecipe codecs are accessible as BuilderCodec
  * - Key fields exist in the Item codec (MaxDurability, Armor, Weapon, etc.)
- * - Item.cachedPacket field is reflectable (our only reflection target)
+ * - The fields the scanner reflects on still exist (RangeValidator.min/max, EntityStatType.hideFromTooltip)
  * - I18nModule is available for name resolution
  * - Item count and mod count are reasonable (sanity check)
  *
@@ -85,12 +85,23 @@ class HealthMonitor(
             ))
         }
 
-        // ── cachedPacket Reflection ─────────────────────────────────────
+        // ── Reflection targets ItemForge actually uses ───────────────────
+        // (Finding #18: this used to check Item.cachedPacket, which nothing reads any more —
+        // OverrideEngine calls the public Item.invalidatePacketCache(). These are the fields the
+        // scanner really reflects on; a rename shows up here at boot instead of as silently
+        // missing min/max limits or internal stats leaking into the editor.)
 
-        checks.add(checkField("Item.cachedPacket") {
-            val field = Item::class.java.getDeclaredField("cachedPacket")
-            field.isAccessible = true
-            field
+        checks.add(checkField("RangeValidator.min") {
+            com.hypixel.hytale.codec.validation.validator.RangeValidator::class.java
+                .getDeclaredField("min").also { it.isAccessible = true }
+        })
+        checks.add(checkField("RangeValidator.max") {
+            com.hypixel.hytale.codec.validation.validator.RangeValidator::class.java
+                .getDeclaredField("max").also { it.isAccessible = true }
+        })
+        checks.add(checkField("EntityStatType.hideFromTooltip") {
+            com.hypixel.hytale.server.core.modules.entitystats.asset.EntityStatType::class.java
+                .getDeclaredField("hideFromTooltip").also { it.isAccessible = true }
         })
 
         // ── I18n Module ─────────────────────────────────────────────────

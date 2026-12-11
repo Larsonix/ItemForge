@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.2.0 - Update 8 Ready
+
+Hytale's Update 8 is out, and ItemForge runs on it. This time around there are also lots of fixes, mostly for batch edits and recipes. Nothing to reconfigure : drop in the new jar and your saved edits carry over.
+
+---
+
+### Update 8
+
+- **Runs on Hytale 0.8.** Tested in game on 0.8.0 and 0.8.1. It no longer runs on older servers : if yours is still on 0.5, 0.6 or 0.7, stay on ItemForge 1.1.0.
+- **New damage types are editable.** Hytale now has Crush, Earth, Lightning, Water and Wind. They show up in the Defense and Damage tabs with the rest.
+
+### Fixed
+
+- **Closing the dashboard with Escape no longer disconnects you.** A few seconds after you closed it with Escape, a leftover timer made the server update parts of the page you no longer had open, and the game kicked you. The dashboard now stops its timers when it closes.
+- **Save & Close no longer saves This item edits to every copy.** With This item selected, Save only changed the stack in your hand, but Save & Close changed every copy of the item on the server. Both buttons save to the same place now.
+- **Saving a stat no longer removes its other modifiers.** If a stat had more than one modifier, saving it kept only the first one.
+- **A typo in items.json no longer wipes every edit.** If the file had a mistake in it, ItemForge started empty and the next save wrote over it. Now it loads your newest valid backup and keeps the broken file next to it, named items.json.corrupt- with the time, so you can fix it by hand.
+- **The dashboard field filter froze the server.** Filtering by a field read every item in the game (7,771 on Update 8) while the server waited. It runs in the background now.
+- **Durability edits reset the quality of held items.** Updating the stacks people hold to a new max durability lost the quality set on that one stack. It keeps it now, and also covers tools, ability slots and the rune bag.
+- **Failed saves show up in chat.** If a save fails after the editor already said it was saved, you get a chat message instead of nothing.
+- **Clearing a number box no longer saves the old value.** An empty box now means no change.
+
+### Batch Edits
+
+- **Edits on armor stats never applied.** Changing something like an armor's Health bonus in a batch failed on every item, 0 out of 4 in my test. It wrote the value in the wrong shape and the game refused it. It applies now, and Undo works on it.
+- **Undo on a recipe batch no longer resets your older edits.** It used to put every recipe back to vanilla, including the ones you had changed by hand before the batch. It restores what you had now.
+- **Batch scaling no longer skips recipes that use resources.** Recipes that take a resource like planks were left out. They're included now.
+- **Resetting a recipe ItemForge created now removes it right away.** It used to stay craftable until a restart.
+
+### Recipes
+
+- **Recipe changes no longer go back to vanilla.** The game now rebuilds an item's recipes every time the item reloads, so saving any stat on an item quietly put its recipe back until the next restart. Your recipe changes stay now.
+- **Saving a recipe no longer removes bench settings.** It used to throw away anything the editor doesn't show, like the augment tags Goblin paintings need at their bench.
+- **/itemforge reload now applies recipe changes.** It used to read recipes.json again without applying anything. A value you deleted from items.json also stayed until a restart, and now it goes on reload.
+
+### Smaller Fixes
+
+- The dashboard grid no longer goes blank after a search.
+- Fields with the same name in the batch picker say which group they're in, like Health (Armor Stats).
+- The modified count updates right after a batch.
+- The lore box no longer shows a raw msg key for items like the Goblin painting replicas.
+- Batch results are now rounded, so items.json gets 13.6 instead of 13.600000000000001.
+- Chat messages now use the item names players see in game.
+- Two startup warnings on Update 8 are gone.
+
 ## 1.1.0 - Update 6 Ready
 
 Hytale's Update 6 is out, and ItemForge works on it. Nothing to reconfigure, nothing to migrate :

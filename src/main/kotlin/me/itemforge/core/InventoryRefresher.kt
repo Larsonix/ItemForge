@@ -142,11 +142,35 @@ class InventoryRefresher(
     }
 
     /**
-     * Refreshes all inventory sections for a single player.
+     * Every inventory section a durable stack can sit in, resolved once.
      *
-     * Checks all 5 sections: Hotbar, Armor, Storage, Utility, Backpack.
-     * Uses the specific component types directly (not section IDs) because
-     * `getComponentTypeById(-1)` for Hotbar may be missing from the switch.
+     * Hotbar, Armor, Storage, Utility, Backpack and Tool exist on every supported engine (Tool was
+     * missing here before — finding #2). AbilitySlots and RuneBag came in the 0.7 line (present on 0.7.6,
+     * absent on 0.6.9, measured by apifloor 2026-12-11): they are
+     * resolved behind a Throwable guard, so on an older engine the missing class is skipped instead
+     * of breaking the refresh (HotSpot links a static call lazily, at first execution). Uses the
+     * component types directly (not section IDs) because `getComponentTypeById(-1)` for Hotbar may
+     * be missing from the switch.
+     */
+    private val sectionTypes: List<com.hypixel.hytale.component.ComponentType<
+        com.hypixel.hytale.server.core.universe.world.storage.EntityStore, out InventoryComponent>> by lazy {
+        val always = listOf(
+            InventoryComponent.Hotbar.getComponentType(),
+            InventoryComponent.Armor.getComponentType(),
+            InventoryComponent.Storage.getComponentType(),
+            InventoryComponent.Utility.getComponentType(),
+            InventoryComponent.Backpack.getComponentType(),
+            InventoryComponent.Tool.getComponentType(),
+        )
+        val since080 = listOfNotNull(
+            runCatching { InventoryComponent.AbilitySlots.getComponentType() }.getOrNull(),
+            runCatching { InventoryComponent.RuneBag.getComponentType() }.getOrNull(),
+        )
+        always + since080
+    }
+
+    /**
+     * Refreshes every inventory section ([sectionTypes]) for a single player.
      *
      * @return Number of ItemStacks updated
      */
@@ -157,16 +181,6 @@ class InventoryRefresher(
         newMaxByItem: Map<String, Double>
     ): Int {
         var updated = 0
-
-        // Iterate all inventory section types directly
-        // (InventoryComponent.EVERYTHING order: armor, hotbar, utility, storage, backpack)
-        val sectionTypes = arrayOf(
-            InventoryComponent.Hotbar.getComponentType(),
-            InventoryComponent.Armor.getComponentType(),
-            InventoryComponent.Storage.getComponentType(),
-            InventoryComponent.Utility.getComponentType(),
-            InventoryComponent.Backpack.getComponentType(),
-        )
 
         for (componentType in sectionTypes) {
             val section = store.getComponent(ref, componentType) ?: continue
@@ -206,23 +220,16 @@ class InventoryRefresher(
             // unnecessary inventory packets for items unaffected by the change)
             if (existing.maxDurability == newMax) return@replaceAll existing
 
-            // Build replacement with updated maxDurability
             val newDurability = computeNewDurability(
                 existing.durability, existing.maxDurability, newMax
             )
-            val replacement = ItemStack(
-                existing.itemId,
-                existing.quantity,
-                newDurability,
-                newMax,
-                existing.metadata
-            )
-
-            // Preserve overrideDroppedItemAnimation flag (5-arg constructor doesn't set it,
-            // defaults to false. Must copy explicitly if the original had it set.)
-            if (existing.overrideDroppedItemAnimation) {
-                replacement.setOverrideDroppedItemAnimation(true)
-            }
+            // The engine's own copy methods (0.8.0 ItemStack.java:377-402: `new ItemStack(this,
+            // metadata)`, then set one field) keep EVERY other property: metadata, the 0.8.0
+            // per-stack quality (qualityIndexOverride), state, overrideDroppedItemAnimation, and any
+            // field a later engine adds. The old 5-argument rebuild dropped quality and state
+            // (finding #1). withMaxDurability first (it clamps durability to the new max), then the
+            // exact durability our rules chose.
+            val replacement = existing.withMaxDurability(newMax).withDurability(newDurability)
 
             updated++
             replacement

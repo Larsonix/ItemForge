@@ -129,7 +129,7 @@ data class PluginConfig(
          * @param configFile Path to config.yml
          * @return Parsed config
          */
-        fun load(configFile: Path): PluginConfig {
+        fun load(configFile: Path, logger: com.hypixel.hytale.logger.HytaleLogger? = null): PluginConfig {
             // Ensure the file exists — copy defaults if not
             if (!Files.exists(configFile)) {
                 copyDefaultConfig(configFile)
@@ -141,7 +141,13 @@ data class PluginConfig(
                     parse(reader)
                 }
             } catch (e: Exception) {
-                // Config is corrupt or unparseable — use defaults
+                // Config is corrupt or unparseable — use defaults, and SAY so (finding #16): the
+                // owner's limits and opt-outs (metrics, audit log) are being ignored.
+                logger?.atSevere()?.log(
+                    "%s could not be read (%s), so ItemForge is using its default settings. Your limits, " +
+                        "metrics opt-out and audit setting are ignored until you fix it and run /itemforge reload.",
+                    configFile.fileName, e.message
+                )
                 DEFAULT
             }
         }

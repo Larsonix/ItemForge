@@ -68,6 +68,11 @@ object BsonOriginalsLookup {
         }
 
         val bsonValue = BsonHelper.getNestedValue(originalBson, fieldId) ?: return null
+        // Modifier arrays (StatModifiers etc.): log the old AMOUNT, as forField shows it, not the
+        // raw array (finding #47).
+        if (bsonValue.bsonType == BsonType.ARRAY) {
+            BsonHelper.extractModifierAmount(bsonValue.asArray())?.let { return it }
+        }
         return BsonHelper.bsonToKotlin(bsonValue)
     }
 

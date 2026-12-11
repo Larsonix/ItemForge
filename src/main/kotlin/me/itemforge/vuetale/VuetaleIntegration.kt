@@ -195,7 +195,7 @@ class VuetaleIntegration(
 
                     // Increment page generation — any in-flight deferred close from a previous
                     // editor session sees the mismatch and aborts instead of unmounting this page.
-                    bridge!!.onEditorOpened(playerId.toString())
+                    bridge!!.onEditorOpened(playerId.toString(), itemId)
 
                     // ── Prevent Vuetale's evalScriptAsync unmount hang on Escape ──
                     // On Escape, Hytale fires onDismiss → removeApp → App.unmount() →

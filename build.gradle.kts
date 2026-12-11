@@ -63,6 +63,11 @@ val stripCreditor = if (creditorJar.exists()) tasks.register<Jar>("stripCreditor
     destinationDirectory.set(layout.buildDirectory.dir("creditor"))
     from(zipTree(creditorJar)) {
         exclude("manifest.json", "icon-256.png", "META-INF/**")
+        // Hytale 0.8.0 wants an asset key to start with a capital ("Asset key 'creditor' for file
+        // '/Server/Credits/creditor.json' has incorrect format! Expected: 'Creditor'", boot log
+        // 2026-12-10). Creditor finds a credit by its "Plugin" field, never by the file name
+        // (CreditAsset.findByPlugin), so the rename changes nothing else.
+        rename { if (it == "creditor.json") "Creditor.json" else it }
     }
 } else null
 
@@ -93,6 +98,8 @@ dependencies {
 
     // Testing
     testImplementation("com.hypixel.hytale:Server:$hytaleServerVersion")
+    // Gson is compileOnly above (the server provides it at runtime); tests run without a server.
+    testImplementation("com.google.code.gson:gson:2.10.1")
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.0")
 }
@@ -114,6 +121,10 @@ tasks.shadowJar {
 
     // Clean up JAR signatures from dependencies
     exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/INDEX.LIST")
+
+    // Vite writes source maps next to the compiled pages (useful when debugging locally); the
+    // server never reads them, so keep them out of the shipped jar (~415 KB, finding #49).
+    exclude("vuetale/**/*.map")
 
     mergeServiceFiles()
 }
@@ -234,8 +245,18 @@ val npmBuild = tasks.register<Exec>("npmBuild") {
     val nodeModules = uiDir.resolve("node_modules")
     val outputDir = file("src/main/resources/vuetale/itemforge/pages")
 
-    // Only run if the UI project exists and has been npm-installed
-    onlyIf { uiDir.resolve("package.json").exists() && nodeModules.exists() }
+    // Fail loudly when the UI packages are not installed (finding #49). This used to be a silent
+    // onlyIf skip: the build stayed green and shipped whatever compiled JS was already on disk —
+    // measured 2026-12-10, a fresh `clean build` with no node_modules rebuilt no UI at all.
+    onlyIf { uiDir.resolve("package.json").exists() }
+    doFirst {
+        if (!nodeModules.exists()) {
+            throw GradleException(
+                "src/ui/node_modules is missing, so the Vue UI cannot be rebuilt. " +
+                    "Run `npm ci` in src/ui, then build again."
+            )
+        }
+    }
 
     inputs.dir(uiDir.resolve("lib"))
     inputs.file(uiDir.resolve("vite.config.ts"))

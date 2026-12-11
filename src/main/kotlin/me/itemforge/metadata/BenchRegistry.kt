@@ -29,17 +29,22 @@ import com.hypixel.hytale.logger.HytaleLogger
  */
 class BenchRegistry(private val logger: HytaleLogger? = null) {
 
-    /** benchId → BenchInfo. Ordered by insertion (alphabetical after sorting). */
-    private val benches = LinkedHashMap<String, BenchInfo>()
+    /**
+     * benchId → BenchInfo, alphabetical. Replaced WHOLE by [init] (volatile swap), never mutated in
+     * place, so a reader on another thread always sees one complete registry.
+     */
+    @Volatile
+    private var benches: Map<String, BenchInfo> = emptyMap()
 
     /**
      * Scans all recipes for bench references and builds the registry.
      *
-     * Safe to call multiple times (clears and rebuilds). Called on startup
-     * and on `/itemforge reload`.
+     * Safe to call multiple times and from any thread (builds a new map, then swaps it in). Called
+     * on startup, and — since finding #37 — after any runtime recipe load (AssetLoadListener) and
+     * on `/itemforge reload`, so a bench a mod adds later appears in the recipe bench dropdown.
      */
     fun init() {
-        benches.clear()
+        val benches = LinkedHashMap<String, BenchInfo>()
 
         // Intermediate: collect unique bench data from all recipes
         val benchData = LinkedHashMap<String, MutableBenchData>()
@@ -88,6 +93,7 @@ class BenchRegistry(private val logger: HytaleLogger? = null) {
             )
         }
 
+        this.benches = benches
         logger?.atInfo()?.log(
             "BenchRegistry: discovered %d bench(es) from %d recipe(s)",
             benches.size, recipeMap.assetMap.size

@@ -36,13 +36,18 @@ import com.hypixel.hytale.server.core.modules.entity.damage.DamageCause
  * deprecated statics for exactly `COMMAND`, `DROWNING`, `ENVIRONMENT`, `FALL`, `OUT_OF_WORLD` and
  * `SUFFOCATION`, and the asset registry adds the near-duplicate `Environmental`.
  *
- * ## Measured, 2026-08-27
+ * ## Measured
  *
- * The `damage_cause` registry holds 15 members and is **identical** on 0.5.4 and 0.6.0-pre.9:
- * `Bludgeoning, Command, Drowning, Elemental, Environment, Environmental, Fall, Fire, Ice,
- * OutOfWorld, Physical, Poison, Projectile, Slashing, Suffocation`. Fifteen minus the seven
- * excluded is exactly the eight that were hardcoded, so on vanilla this changes nothing visible.
- * It changes what happens on a modded or future server.
+ * 2026-08-27: 15 members, identical on 0.5.4 and 0.6.0-pre.9 — fifteen minus the seven excluded
+ * was exactly the eight once hardcoded.
+ *
+ * 2026-12-10, on 0.8.0: 20 members — the 15 plus `Crush`, `Earth`, `Lightning`, `Water`, `Wind`.
+ * All five are COMBAT causes, so the exclusion list is unchanged: `Crush` inherits `Physical`
+ * (`Inherits: Physical`, physical death message, durability loss, and its asset's own note "exists
+ * to facilitate sub types"), and the other four are elemental. 0.8.0 also adds cause inheritance
+ * (`DamageCause#isOrInherits`), which needs nothing from us: resistance/enhancement maps are still
+ * keyed by the exact cause id. This is also why the exclusion-list design matters — the five
+ * appeared here by themselves, with no code change.
  */
 object EngineRegistries {
 
@@ -62,10 +67,19 @@ object EngineRegistries {
 
     /**
      * Used only when the live registry cannot be read — e.g. this is called before assets finish
-     * loading. Matches the vanilla combat set measured on 0.5.4 and 0.6.0-pre.9, so the fallback
-     * is correct on vanilla and merely incomplete on a modded server.
+     * loading. The vanilla combat set measured on 0.8.0 (13): correct on vanilla 0.8.0, merely
+     * incomplete on a modded server. On an older engine the five 0.8.0 causes simply never match
+     * an item key, so listing them costs nothing; the "absent from registry" warning below compares
+     * against [PRE_080_COMBAT_CAUSES] so it does not cry wolf on 0.5–0.7.
      */
     private val FALLBACK_COMBAT_DAMAGE_CAUSES = setOf(
+        "Physical", "Projectile", "Bludgeoning", "Slashing",
+        "Fire", "Ice", "Elemental", "Poison",
+        "Crush", "Earth", "Lightning", "Water", "Wind"
+    )
+
+    /** The combat causes present on every supported engine (0.5.0 onward). */
+    private val PRE_080_COMBAT_CAUSES = setOf(
         "Physical", "Projectile", "Bludgeoning", "Slashing",
         "Fire", "Ice", "Elemental", "Poison"
     )
@@ -150,7 +164,7 @@ object EngineRegistries {
                     discovered.size, discovered.joinToString(", ")
                 )
             }
-            val missing = FALLBACK_COMBAT_DAMAGE_CAUSES - combat
+            val missing = PRE_080_COMBAT_CAUSES - combat
             if (missing.isNotEmpty()) {
                 // A vanilla cause vanishing is a genuine engine change worth shouting about.
                 logger.atWarning().log(
